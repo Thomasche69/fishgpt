@@ -13,6 +13,30 @@ uv pip install --python .venv/bin/python -r requirements.txt
 Torch trains on the Mac's GPU (`mps`), which is enough to check that the code
 runs before spending Colab time.
 
+## The model
+
+`fishgpt/` is the Qwen3.5-0.8B language model design built from scratch: 3 Gated
+DeltaNet layers for every gated attention layer, plus a multi-token-prediction head.
+The design and what the build found are in
+`docs/superpowers/specs/2026-11-27-fishgpt-architecture-design.md`.
+
+```python
+from fishgpt import FishGPT, fish_s, describe
+model = FishGPT(fish_s())   # 88M parameters; fish_m() is 226M; qwen35_08b() is Qwen's exact shape
+print(describe(model))
+```
+
+To run the checks (about a minute; downloads Qwen3.5-0.8B's 1.75 GB of weights the first
+time to compare against Hugging Face's implementation):
+
+```sh
+uv pip install --python .venv/bin/python -r requirements-dev.txt
+.venv/bin/python -m pytest              # everything
+.venv/bin/python -m pytest -m "not slow" # the quick ones only
+```
+
+The GPU kernel check (`gpu_check.py`) runs on Colab, from the last cell of `colab.ipynb`.
+
 ## On Colab (for real training runs)
 
 Open `colab.ipynb` in Colab, choosing it from the GitHub tab with *Include

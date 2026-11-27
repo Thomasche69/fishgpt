@@ -1,0 +1,5 @@
+# Mac only: the reference implementation the model is checked against, and the test runner.
+# Colab doesn't need these.
+-r requirements.txt
+transformers==5.24.1
+pytest

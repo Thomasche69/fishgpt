@@ -20,3 +20,6 @@ wandb/
 # Secrets and OS clutter
 .env
 .DS_Store
+
+# Test runner cache
+.pytest_cache/

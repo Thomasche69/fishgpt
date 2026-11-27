@@ -273,6 +273,37 @@ Names inside the package; how the tests are organized; exact numeric tolerances 
 as the actual numbers are reported); whether to use `torch.compile`; how parameters are grouped in the code; and any detail not pinned
 down above that doesn't affect the weight check.
 
+## What the build found (2026-11-27)
+
+- **Checks 1–6 pass on the Mac** (`pytest`, 31 tests, about a minute). Check 7 waits for a
+  GPU session the owner approves.
+  - Kernel agreement: about 1e-15 in float64, for outputs, memory and gradients.
+  - Weight check: the worst relative difference in any layer is 3e-6, with the same top
+    token at every position.
+  - Greedy generation: identical to transformers for all three prompts, with no near-ties
+    needed.
+  - Cached decoding: matches the full forward pass to 2e-6.
+  - fish_s: memorizes one batch in 18 steps.
+- **MTP wiring, settled by check 5** over five texts:
+  - the embedding goes first in the concatenation;
+  - MTP reads the main model's hidden state **after** the final norm (this design's
+    pre-norm guess was wrong: loss 2.81 vs 3.72);
+  - MTP's norms are zero-centred (2.81 vs 5.01 for plain).
+  - The reversed concatenation order scores 16+, worse than chance. The config defaults
+    now say so.
+- **The short convolution is computed as four multiply-adds off CUDA.** PyTorch's
+  one-filter-per-channel convolution runs channel by channel on a Mac CPU, at about 10 s
+  per generated token. CUDA keeps `F.conv1d`. The generation check swaps the same sum
+  into the reference too, but the layer-by-layer check runs transformers untouched.
+- **Norms compute in at least float32** (float64 stays float64). This is identical to Qwen
+  for fp32 and bf16, and keeps the float64 tests strict: an earlier version cast down to
+  float32 and hid rounding.
+- **Layout:** all layers are in one file, `fishgpt/layers.py`, not a `layers/` folder.
+- **The GPU kernel comes from the `fla-core` package (0.6.0).** The full
+  `flash-linear-attention` package would also pin a transformers version.
+- **Sizes:** `fish_s` 88.1M + 5.1M MTP, `fish_m` 226.3M + 11.7M MTP. `fish_m` is larger
+  than the earlier ~180M estimate because the DeltaNet heads keep Qwen's 128 size.
+
 ## Next, after this is built
 
 The training design: data, tokenizer, Muon for the weight matrices with AdamW for

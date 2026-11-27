@@ -8,3 +8,5 @@ datasets        # Hugging Face datasets, for downloading text corpora
 tqdm            # progress bars
 matplotlib      # loss curves
 ipykernel       # lets VS Code run notebooks with this environment
+safetensors     # reading model weight files
+huggingface_hub # downloading Qwen's weights for the reference check
