@@ -1,0 +1,22 @@
+# Python environment
+.venv/
+__pycache__/
+*.pyc
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Big files: datasets, tokenized data, model weights, run logs
+data/
+checkpoints/
+out/
+runs/
+*.pt
+*.pth
+*.bin
+*.safetensors
+wandb/
+
+# Secrets and OS clutter
+.env
+.DS_Store

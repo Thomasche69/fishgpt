@@ -1,0 +1,10 @@
+# Unpinned on purpose: Colab ships its own CUDA build of torch, and pip
+# leaves an already-installed package alone. Pinning torch here would make
+# Colab swap it for a different build.
+torch>=2.4
+numpy
+tiktoken        # GPT-2 style tokenizer
+datasets        # Hugging Face datasets, for downloading text corpora
+tqdm            # progress bars
+matplotlib      # loss curves
+ipykernel       # lets VS Code run notebooks with this environment
