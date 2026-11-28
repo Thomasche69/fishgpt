@@ -45,8 +45,40 @@ def main() -> None:
     print(f"\nCheck 7 result: {verdict}")
 
 
+NAMES = ["output", "final memory", "grad q", "grad k", "grad v", "grad g", "grad beta"]
+
+
+def run_kernel(fn, inputs, state0, grads_in, dtype):
+    """Outputs and gradients of one kernel. q, k, v and beta in `dtype`; g always fp32 (as in the model).
+
+    The gradients flowing back are random numbers of ordinary size (as in fla's own tests).
+    Backpropagating a mean over millions of elements instead makes every gradient so small
+    that float16 rounds it towards zero, which measures the test rather than the kernel.
+    """
+    leaves = [x.to(torch.float32 if i == 3 else dtype).clone().requires_grad_() for i, x in enumerate(inputs)]
+    out, state = fn(*leaves, initial_state=state0, output_final_state=True)
+    torch.autograd.backward([out, state], [grads_in[0].to(out.dtype), grads_in[1].to(state.dtype)])
+    return [out.float(), state.float()] + [x.grad.float() for x in leaves]
+
+
+def errors(ref, test):
+    """Typical (RMS) and worst-element error, both relative to the reference's size."""
+    rms = ((test - ref).square().mean().sqrt() / ref.square().mean().sqrt().clamp_min(1e-12)).item()
+    worst = ((test - ref).abs().max() / ref.abs().max().clamp_min(1e-12)).item()
+    return rms, worst
+
+
 def compare_kernels(dtype) -> bool:
-    print("\nKernel agreement, flash-linear-attention vs our chunked PyTorch version:")
+    """Two questions, kept apart:
+    1. Is the fla kernel correct? Run it in float32: it must match ours almost exactly.
+    2. Is its low-precision error normal? Run it in `dtype` and judge the typical (RMS) error,
+       as fla's own tests do. The worst single element is shown too, for information.
+    Both kernels get the same rounded inputs, so input rounding isn't counted as kernel error.
+    """
+    low = str(dtype).replace("torch.", "")
+    print(f"\nKernel agreement, flash-linear-attention vs our chunked PyTorch version (float32 reference):")
+    print(f"  {'':<26} {'fla in float32':>16}   {'fla in ' + low + ': typical / worst':>30}")
+    rms_limit = 3e-2 if dtype == torch.bfloat16 else 1e-2
     torch.manual_seed(0)
     ok = True
     for batch, time_, key_heads, value_heads in [(2, 512, 4, 4), (2, 300, 4, 8), (1, 2048, 8, 8)]:
@@ -56,21 +88,22 @@ def compare_kernels(dtype) -> bool:
         g = -torch.rand(batch, time_, value_heads, device="cuda") * 3
         beta = torch.rand(batch, time_, value_heads, device="cuda")
         state0 = torch.randn(batch, value_heads, 128, 128, device="cuda") * 0.1
-        results = {}
-        for label, fn, cast in [("ours", chunk_gated_delta_rule, torch.float32), ("fla", fla_gated_delta_rule, dtype)]:
-            # As inside the model: q, k, v and beta in the training precision, g always fp32.
-            inputs = [x.to(torch.float32 if i == 3 else cast).clone().requires_grad_() for i, x in enumerate((q, k, v, g, beta))]
-            out, state = fn(*inputs, initial_state=state0, output_final_state=True)
-            (out.float().square().mean() + state.float().square().mean()).backward()
-            results[label] = [out.float(), state.float()] + [x.grad.float() for x in inputs]
-        names = ["output", "final memory", "grad q", "grad k", "grad v", "grad g", "grad beta"]
-        worst = 0.0
-        for n, a, b in zip(names, results["ours"], results["fla"]):
-            rel = ((a - b).abs().max() / a.abs().max().clamp_min(1e-6)).item()
-            worst = max(worst, rel)
-            print(f"  [{batch}x{time_}, heads {key_heads}/{value_heads}] {n:<13} relative max diff {rel:.1e}")
-        tolerance = 5e-2 if dtype == torch.bfloat16 else 1e-2
-        ok &= worst < tolerance
+        # Round to the low precision once, so every run starts from identical numbers.
+        inputs = [x if i == 3 else x.to(dtype).float() for i, x in enumerate((q, k, v, g, beta))]
+        grads_in = [torch.randn_like(v).to(dtype).float(), torch.randn_like(state0).to(dtype).float()]
+
+        ref = run_kernel(chunk_gated_delta_rule, inputs, state0, grads_in, torch.float32)
+        fla32 = run_kernel(fla_gated_delta_rule, inputs, state0, grads_in, torch.float32)
+        fla_low = run_kernel(fla_gated_delta_rule, inputs, state0, grads_in, dtype)
+        for name, r, a, b in zip(NAMES, ref, fla32, fla_low):
+            rms32, _ = errors(r, a)
+            rms_low, worst_low = errors(r, b)
+            # float32 on Ampere and newer may use TF32 inside Triton, hence 2e-3 rather than ~1e-6.
+            good = rms32 < 2e-3 and rms_low < rms_limit
+            ok &= good
+            label = f"[{batch}x{time_}, heads {key_heads}/{value_heads}] {name}"
+            print(f"  {label:<40} {rms32:>9.1e}        {rms_low:>9.1e} / {worst_low:.1e}" + ("" if good else "   <-- too far"))
+    print(f"  (pass: float32 typical error under 2e-3, {low} typical error under {rms_limit:.0e})")
     return ok
 
 
