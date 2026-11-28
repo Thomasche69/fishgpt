@@ -1,4 +1,5 @@
-"""Check 7, for a Colab GPU (a T4 first, an L4 if needed; not an A100).
+"""Check 7, for a Colab GPU. The kernel check passed on a T4 (fp16) and an L4 (bf16); on an
+A100 only the speed test is still needed, and only when the owner approves the session.
 
     !pip install -q fla-core==0.6.0
     !python -u gpu_check.py            # everything
@@ -112,12 +113,15 @@ def compare_kernels(dtype, comparisons) -> bool:
         for name, r, a, b in zip(NAMES, ref, fla32, fla_low):
             rms32, _ = errors(r, a)
             rms_low, worst_low = errors(r, b)
-            # float32 on Ampere and newer may use TF32 inside Triton, hence 2e-3 rather than ~1e-6.
-            good = rms32 < 2e-3 and rms_low < rms_limit
+            # On Ampere and newer, Triton does float32 matrix products in TF32 (about 3 significant
+            # digits): an L4 gives ~1.5e-3 here, a T4 ~1e-6. A wrong kernel is off by ~1.
+            good = rms32 < 5e-3 and rms_low < rms_limit
             ok &= good
             label = f"[{batch}x{time_}, heads {key_heads}/{value_heads}] {name}"
             print(f"  {label:<40} {rms32:>9.1e}        {rms_low:>9.1e} / {worst_low:.1e}" + ("" if good else "   <-- too far"))
-    print(f"  (pass: float32 typical error under 2e-3, {low} typical error under {rms_limit:.0e})")
+    print(f"  (pass: float32 typical error under 5e-3, {low} typical error under {rms_limit:.0e})")
+    if torch.cuda.get_device_capability(0)[0] >= 8:
+        print("  (on this GPU fla's float32 matrix products run in TF32, hence ~1e-3 rather than ~1e-6)")
     return ok
 
 

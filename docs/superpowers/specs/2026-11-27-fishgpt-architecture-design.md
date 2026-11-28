@@ -275,13 +275,23 @@ down above that doesn't affect the weight check.
 
 ## What the build found (2026-11-27)
 
-- **Checks 1–6 pass on the Mac** (`pytest`, about a minute). **Check 7's kernel part
-  passes on a Colab T4 in float16 (2026-11-28).**
-  - fla in float32 matches our chunked version to 8e-7–6e-6 for the outputs, the memory
-    and all five gradients. That covers uneven heads (4 key / 8 value) and 2,048 tokens.
-  - In float16 the typical error is 1.4e-4–5.6e-4.
-  - Still open: bf16 (the T4 can't do it), planned for the start of the first A100
-    session; and the speed numbers.
+- **Checks 1–6 pass on the Mac** (`pytest`, about a minute). **Check 7 passes on a Colab
+  T4 in float16 and on a Colab L4 in bfloat16 (2026-11-28).**
+  - T4: fla in float32 matches our chunked version to 8e-7–6e-6 for the outputs, the
+    memory and all five gradients. That covers uneven heads (4 key / 8 value) and 2,048
+    tokens. In float16 the typical error is 1.4e-4–5.6e-4.
+  - L4: in bfloat16 the typical error is 2.1e-3–7.3e-3. That is the size bf16 itself costs
+    (it keeps 8 significant bits; fp16 keeps 11, so it rounds 8× finer, and the T4's
+    float16 errors were 10–15× smaller). fla "in float32" is 4.5e-4–1.7e-3 here, because Triton does float32 matrix
+    products in TF32 on Ampere and newer. The check's float32 limit is 5e-3 for that
+    reason; a wrong kernel is off by about 1.
+  - Speed on the L4, `fish_s`, batch 8 × 1,024 tokens, forward and backward with MTP, no
+    optimizer step: fla 13,571 tokens/s (604 ms/step, peak 10.0 GB); our chunked
+    PyTorch version 7,222 tokens/s (1,134 ms/step, 14.9 GB). That is roughly a tenth of
+    the L4's bf16 matrix throughput: a model this narrow spends much of its time on small
+    memory-bound operations.
+  - Still open: the A100's speed, for choosing which GPU gives the most tokens per
+    compute unit. Only `gpu_check.py speed` is needed there.
   - The first T4 run seemed to show 3–18% gradient errors. That was the check, not the
     kernel: backpropagating a mean over hundreds of thousands of values made the float16
     gradients round towards zero. The check now uses ordinary-sized gradients, as fla's
@@ -312,7 +322,8 @@ down above that doesn't affect the weight check.
   head, with more copies kept for the backward pass, all done twice because of MTP.
   `FishGPT.loss` now computes it a chunk at a time and recomputes each chunk's scores
   during the backward pass. The result is identical: loss difference 0 and gradients
-  within 5e-17 in float64.
+  within 5e-17 in float64. Before the change, the T4 crashed in the loss with over 11 GB
+  already in use; after it, the whole step at batch 8 peaks at 10.0 GB (L4, fla).
 - **Layout:** all layers are in one file, `fishgpt/layers.py`, not a `layers/` folder.
 - **The GPU kernel comes from the `fla-core` package (0.6.0).** The full
   `flash-linear-attention` package would also pin a transformers version.
