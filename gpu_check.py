@@ -1,14 +1,19 @@
 """Check 7, for a Colab GPU (a T4 first, an L4 if needed; not an A100).
 
     !pip install -q fla-core==0.6.0
-    !python gpu_check.py
+    !python -u gpu_check.py            # everything
+    !python -u gpu_check.py 2 3        # only kernel comparisons 2 and 3
+    !python -u gpu_check.py speed      # only the speed test
 
 1. The flash-linear-attention kernel gives the same outputs and gradients as our chunked
    PyTorch version, in the precision this GPU trains in (bf16, or fp16 on a T4).
 2. A fish_s forward and backward pass runs, and how many tokens per second it manages with
    each kernel.
+
+It says what it's doing before each step, so if the runtime dies the last line shows where.
 """
 
+import sys
 import time
 
 import torch
@@ -17,11 +22,16 @@ from fishgpt.config import fish_s
 from fishgpt.kernels.gated_delta import chunk_gated_delta_rule, fla_available, fla_gated_delta_rule
 from fishgpt.model import FishGPT
 
+# (batch, time, key heads, value heads). The 2nd has more value heads than key heads.
+COMPARISONS = [(2, 512, 4, 4), (2, 300, 4, 8), (1, 2048, 8, 8)]
 
-def main() -> None:
+
+def main(args: list[str]) -> None:
     if not torch.cuda.is_available():
         print("No CUDA GPU here. Switch the runtime to a T4 (or L4) GPU first.")
         return
+    which = [int(a) for a in args if a.isdigit()] or ([] if args else [1, 2, 3])
+    run_speed = not args or "speed" in args
     name = torch.cuda.get_device_name(0)
     major, minor = torch.cuda.get_device_capability(0)
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
@@ -31,9 +41,9 @@ def main() -> None:
     if not fla_available():
         print("\nflash-linear-attention is not installed: run  !pip install -q fla-core==0.6.0")
         verdict = "FALLBACK"
-    else:
+    elif which:
         try:
-            ok = compare_kernels(dtype)
+            ok = compare_kernels(dtype, [COMPARISONS[i - 1] for i in which])
             verdict = "PASS" if ok else "FAIL"
         except Exception as e:  # installs but won't compile or run on this GPU
             print(f"\nflash-linear-attention installed but failed to run here: {type(e).__name__}: {str(e)[:300]}")
@@ -41,8 +51,10 @@ def main() -> None:
         if verdict == "PASS" and dtype == torch.float16:
             verdict = "PARTIAL (fp16 only; training on an A100 uses bf16, so repeat on an L4)"
 
-    speed(dtype, use_fla=verdict.startswith(("PASS", "PARTIAL")))
-    print(f"\nCheck 7 result: {verdict}")
+    if run_speed:
+        speed(dtype, use_fla=verdict.startswith(("PASS", "PARTIAL")))
+    if which:
+        print(f"\nCheck 7 result for comparisons {which}: {verdict}")
 
 
 NAMES = ["output", "final memory", "grad q", "grad k", "grad v", "grad g", "grad beta"]
@@ -68,7 +80,7 @@ def errors(ref, test):
     return rms, worst
 
 
-def compare_kernels(dtype) -> bool:
+def compare_kernels(dtype, comparisons) -> bool:
     """Two questions, kept apart:
     1. Is the fla kernel correct? Run it in float32: it must match ours almost exactly.
     2. Is its low-precision error normal? Run it in `dtype` and judge the typical (RMS) error,
@@ -81,7 +93,9 @@ def compare_kernels(dtype) -> bool:
     rms_limit = 3e-2 if dtype == torch.bfloat16 else 1e-2
     torch.manual_seed(0)
     ok = True
-    for batch, time_, key_heads, value_heads in [(2, 512, 4, 4), (2, 300, 4, 8), (1, 2048, 8, 8)]:
+    for batch, time_, key_heads, value_heads in comparisons:
+        number = COMPARISONS.index((batch, time_, key_heads, value_heads)) + 1
+        print(f"  ... comparison {number}: running ours, then fla in float32, then fla in {low}", flush=True)
         q = torch.randn(batch, time_, key_heads, 128, device="cuda")
         k = torch.randn(batch, time_, key_heads, 128, device="cuda")
         v = torch.randn(batch, time_, value_heads, 128, device="cuda")
@@ -107,12 +121,13 @@ def compare_kernels(dtype) -> bool:
     return ok
 
 
-def speed(dtype, use_fla: bool) -> None:
-    print("\nfish_s forward + backward, batch 8 x 1024 tokens:")
+def speed(dtype, use_fla: bool, batch: int = 4) -> None:
+    print(f"\nfish_s forward + backward, batch {batch} x 1024 tokens:")
     for backend in (["fla"] if use_fla else []) + ["chunked"]:
+        print(f"  ... timing the {backend} kernel", flush=True)
         torch.manual_seed(0)
         model = FishGPT(fish_s(delta_backend=backend)).cuda().train()
-        ids = torch.randint(0, model.config.vocab_size, (8, 1024), device="cuda")
+        ids = torch.randint(0, model.config.vocab_size, (batch, 1024), device="cuda")
         for step in range(13):
             if step == 3:  # the first steps include compiling kernels
                 torch.cuda.synchronize()
@@ -124,11 +139,11 @@ def speed(dtype, use_fla: bool) -> None:
         torch.cuda.synchronize()
         per_step = (time.perf_counter() - start) / 10
         memory = torch.cuda.max_memory_allocated() / 1e9
-        print(f"  {backend:<8} {8 * 1024 / per_step:>9,.0f} tokens/s   ({per_step * 1000:.0f} ms/step, peak memory {memory:.1f} GB)")
+        print(f"  {backend:<8} {batch * 1024 / per_step:>9,.0f} tokens/s   ({per_step * 1000:.0f} ms/step, peak GPU memory {memory:.1f} GB)")
         del model
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])
