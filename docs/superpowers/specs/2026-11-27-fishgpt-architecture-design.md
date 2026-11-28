@@ -275,8 +275,17 @@ down above that doesn't affect the weight check.
 
 ## What the build found (2026-11-27)
 
-- **Checks 1–6 pass on the Mac** (`pytest`, 31 tests, about a minute). Check 7 waits for a
-  GPU session the owner approves.
+- **Checks 1–6 pass on the Mac** (`pytest`, about a minute). **Check 7's kernel part
+  passes on a Colab T4 in float16 (2026-11-28).**
+  - fla in float32 matches our chunked version to 8e-7–6e-6 for the outputs, the memory
+    and all five gradients. That covers uneven heads (4 key / 8 value) and 2,048 tokens.
+  - In float16 the typical error is 1.4e-4–5.6e-4.
+  - Still open: bf16 (the T4 can't do it), planned for the start of the first A100
+    session; and the speed numbers.
+  - The first T4 run seemed to show 3–18% gradient errors. That was the check, not the
+    kernel: backpropagating a mean over hundreds of thousands of values made the float16
+    gradients round towards zero. The check now uses ordinary-sized gradients, as fla's
+    own tests do.
   - Kernel agreement: about 1e-15 in float64, for outputs, memory and gradients.
   - Weight check: the worst relative difference in any layer is 3e-6, with the same top
     token at every position.
@@ -298,6 +307,12 @@ down above that doesn't affect the weight check.
 - **Norms compute in at least float32** (float64 stays float64). This is identical to Qwen
   for fp32 and bf16, and keeps the float64 tests strict: an earlier version cast down to
   float32 and hid rounding.
+- **The loss is computed in chunks of 4,096 tokens.** The T4 speed test ran out of memory
+  in the loss: batch 8 × 1,024 tokens × 50,304 vocabulary is 1.6 GB of float32 scores per
+  head, with more copies kept for the backward pass, all done twice because of MTP.
+  `FishGPT.loss` now computes it a chunk at a time and recomputes each chunk's scores
+  during the backward pass. The result is identical: loss difference 0 and gradients
+  within 5e-17 in float64.
 - **Layout:** all layers are in one file, `fishgpt/layers.py`, not a `layers/` folder.
 - **The GPU kernel comes from the `fla-core` package (0.6.0).** The full
   `flash-linear-attention` package would also pin a transformers version.

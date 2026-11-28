@@ -114,6 +114,27 @@ def test_no_peeking_at_later_tokens(device):
     assert (a.logits[0, 25:] - b.logits[0, 25:]).abs().max().item() > 0
 
 
+def test_chunked_loss_matches_plain_loss():
+    """The memory-saving loss gives the same value and the same gradients as the plain one."""
+    import torch.nn.functional as F
+
+    ids = torch.randint(0, 97, (3, 30), generator=torch.Generator().manual_seed(5))
+    model = tiny_model()
+    loss, parts = model.loss(ids, mtp_weight=0.3, chunk_tokens=7)  # 7 doesn't divide the 87 tokens
+    grads = torch.autograd.grad(loss, list(model.parameters()))
+
+    out = model(ids, return_mtp=True)
+    main = F.cross_entropy(out.logits[:, :-1].flatten(0, 1), ids[:, 1:].flatten())
+    mtp = F.cross_entropy(out.mtp_logits[:, :-1].flatten(0, 1), ids[:, 2:].flatten())
+    plain = main + 0.3 * mtp
+    plain_grads = torch.autograd.grad(plain, list(model.parameters()))
+
+    assert abs(parts["main"].item() - main.item()) < 1e-12 and abs(parts["mtp"].item() - mtp.item()) < 1e-12
+    worst = max((a - b).abs().max().item() for a, b in zip(grads, plain_grads))
+    print(f"\n  loss diff {abs(loss.item() - plain.item()):.1e}, worst gradient diff {worst:.1e}")
+    assert worst < 1e-12
+
+
 def test_backends_agree_inside_the_model():
     ids = torch.randint(0, 97, (1, 30), generator=torch.Generator().manual_seed(2))
     with torch.no_grad():

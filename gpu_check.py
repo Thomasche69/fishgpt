@@ -121,13 +121,27 @@ def compare_kernels(dtype, comparisons) -> bool:
     return ok
 
 
-def speed(dtype, use_fla: bool, batch: int = 4) -> None:
-    print(f"\nfish_s forward + backward, batch {batch} x 1024 tokens:")
+def speed(dtype, use_fla: bool) -> None:
+    """fish_s training steps per second. Tries batch 8 first; on a GPU that's too small, batch 4."""
+    print("\nfish_s forward + backward, 1024-token sequences:")
     for backend in (["fla"] if use_fla else []) + ["chunked"]:
-        print(f"  ... timing the {backend} kernel", flush=True)
-        torch.manual_seed(0)
-        model = FishGPT(fish_s(delta_backend=backend)).cuda().train()
-        ids = torch.randint(0, model.config.vocab_size, (batch, 1024), device="cuda")
+        for batch in (8, 4):
+            print(f"  ... timing the {backend} kernel at batch {batch}", flush=True)
+            try:
+                time_steps(dtype, backend, batch)
+                break
+            except torch.OutOfMemoryError:
+                print(f"  {backend:<8} batch {batch}: out of GPU memory")
+            finally:
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+
+
+def time_steps(dtype, backend: str, batch: int) -> None:
+    torch.manual_seed(0)
+    model = FishGPT(fish_s(delta_backend=backend)).cuda().train()
+    ids = torch.randint(0, model.config.vocab_size, (batch, 1024), device="cuda")
+    try:
         for step in range(13):
             if step == 3:  # the first steps include compiling kernels
                 torch.cuda.synchronize()
@@ -139,10 +153,12 @@ def speed(dtype, use_fla: bool, batch: int = 4) -> None:
         torch.cuda.synchronize()
         per_step = (time.perf_counter() - start) / 10
         memory = torch.cuda.max_memory_allocated() / 1e9
-        print(f"  {backend:<8} {batch * 1024 / per_step:>9,.0f} tokens/s   ({per_step * 1000:.0f} ms/step, peak GPU memory {memory:.1f} GB)")
+        print(
+            f"  {backend:<8} batch {batch}: {batch * 1024 / per_step:>9,.0f} tokens/s"
+            f"   ({per_step * 1000:.0f} ms/step, peak GPU memory {memory:.1f} GB)"
+        )
+    finally:
         del model
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
 
 
 if __name__ == "__main__":

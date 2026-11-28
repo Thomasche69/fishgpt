@@ -78,23 +78,28 @@ class FishGPT(nn.Module):
     def forward(
         self, input_ids: torch.Tensor, cache: FishCache | None = None, return_mtp: bool = False
     ) -> FishOutput:
-        batch, time = input_ids.shape
+        h, positions = self._trunk(input_ids, cache)
+        logits = self.output_layer(self.norm(h))
+        mtp_logits = None
+        if return_mtp and self.mtp is not None:
+            mtp_logits = self.output_layer(self._mtp_hidden(input_ids, h, positions))
+        return FishOutput(logits=logits, hidden=h, mtp_logits=mtp_logits)
+
+    def _trunk(self, input_ids: torch.Tensor, cache: FishCache | None = None):
+        """Embedding and all decoder layers: the last hidden state, before the final norm."""
+        time = input_ids.shape[1]
         start = cache.seq_len if cache is not None else 0
         positions = torch.arange(start, start + time, device=input_ids.device)
-
         h = self.embed_tokens(input_ids)
         cos, sin = self.rotary(positions, h.dtype)
         for i, layer in enumerate(self.layers):
             h = layer(h, cos, sin, cache, i)
         if cache is not None:
             cache.seq_len += time
+        return h, positions
 
-        logits = self.output_layer(self.norm(h))
-        mtp_logits = self._mtp(input_ids, h, positions) if (return_mtp and self.mtp is not None) else None
-        return FishOutput(logits=logits, hidden=h, mtp_logits=mtp_logits)
-
-    def _mtp(self, input_ids: torch.Tensor, hidden: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """Position t combines hidden[t] with the embedding of token t+1, and predicts token t+2."""
+    def _mtp_hidden(self, input_ids: torch.Tensor, hidden: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        """Position t combines hidden[t] with the embedding of token t+1; its output predicts token t+2."""
         cfg = self.config
         h = hidden if cfg.mtp_hidden == "pre_norm" else self.norm(hidden)
         e = self.mtp.pre_fc_norm_embedding(self.embed_tokens(input_ids[:, 1:]))
@@ -103,19 +108,47 @@ class FishGPT(nn.Module):
         cos, sin = self.rotary(positions[1:], x.dtype)
         for layer in self.mtp.layers:
             x = layer(x, cos, sin)
-        return self.output_layer(self.mtp.norm(x))
+        return self.mtp.norm(x)
 
-    def loss(self, input_ids: torch.Tensor, mtp_weight: float = 0.0) -> tuple[torch.Tensor, dict]:
-        """Next-token cross-entropy, plus mtp_weight x the token-after-next loss if asked for."""
-        out = self(input_ids, return_mtp=mtp_weight > 0)
-        main = F.cross_entropy(out.logits[:, :-1].flatten(0, 1).float(), input_ids[:, 1:].flatten())
+    def loss(self, input_ids: torch.Tensor, mtp_weight: float = 0.0, chunk_tokens: int = 4096) -> tuple[torch.Tensor, dict]:
+        """Next-token cross-entropy, plus mtp_weight x the token-after-next loss if asked for.
+
+        The output layer's scores (one per vocabulary entry, for every token) are by far the
+        biggest tensor in training: batch 8 x 1024 tokens x 50,304 entries is 1.6 GB in fp32,
+        and cross-entropy keeps more copies for the backward pass. So the loss is computed
+        `chunk_tokens` tokens at a time, and each chunk's scores are recomputed during the
+        backward pass instead of kept. Same result, a fraction of the memory.
+        """
+        h, positions = self._trunk(input_ids)
+        weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
+        main = chunked_cross_entropy(self.norm(h)[:, :-1], weight, input_ids[:, 1:], chunk_tokens)
         parts = {"main": main.detach()}
         total = main
-        if mtp_weight > 0 and out.mtp_logits is not None and input_ids.shape[1] > 2:
-            mtp = F.cross_entropy(out.mtp_logits[:, :-1].flatten(0, 1).float(), input_ids[:, 2:].flatten())
+        if mtp_weight > 0 and self.mtp is not None and input_ids.shape[1] > 2:
+            mtp_h = self._mtp_hidden(input_ids, h, positions)[:, :-1]
+            mtp = chunked_cross_entropy(mtp_h, weight, input_ids[:, 2:], chunk_tokens)
             parts["mtp"] = mtp.detach()
             total = total + mtp_weight * mtp
         return total, parts
+
+
+def _cross_entropy_sum(h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    logits = F.linear(h, weight)
+    logits = logits.to(torch.promote_types(logits.dtype, torch.float32))  # at least fp32; fp64 stays fp64
+    return F.cross_entropy(logits, targets, reduction="sum")
+
+
+def chunked_cross_entropy(h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, chunk_tokens: int) -> torch.Tensor:
+    """Mean cross-entropy of F.linear(h, weight) against targets, without ever holding all the scores."""
+    from torch.utils.checkpoint import checkpoint
+
+    h = h.reshape(-1, h.shape[-1])
+    targets = targets.reshape(-1)
+    total = h.new_zeros((), dtype=torch.float32)
+    for start in range(0, h.shape[0], chunk_tokens):
+        end = start + chunk_tokens
+        total = total + checkpoint(_cross_entropy_sum, h[start:end], weight, targets[start:end], use_reentrant=False)
+    return total / h.shape[0]
 
 
 def describe(model: FishGPT) -> str:
