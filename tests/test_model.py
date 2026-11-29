@@ -149,8 +149,42 @@ def test_generate_runs_and_is_deterministic():
     a = generate(model, ids, max_new_tokens=12)
     b = generate(model, ids, max_new_tokens=12)
     assert a.shape == (2, 17) and torch.equal(a, b)
-    sampled = generate(model, ids, max_new_tokens=12, temperature=1.0, top_k=10, generator=torch.Generator().manual_seed(0))
-    assert sampled.shape == (2, 17)
+    sample = lambda **kw: generate(model, ids, 12, temperature=1.0, generator=torch.Generator().manual_seed(0), **kw)
+    assert sample(top_k=10).shape == (2, 17)
+    assert torch.equal(sample(top_k=10, top_p=0.9), sample(top_k=10, top_p=0.9))  # same seed, same text
+    assert torch.equal(sample(top_p=1e-9), a)  # keeping only the most likely token is greedy
+
+
+def test_top_p_matches_transformers():
+    """Same rule as Hugging Face's TopPLogitsWarper, on random scores of varied sharpness."""
+    from transformers.generation.logits_process import TopPLogitsWarper
+
+    from fishgpt.generate import top_p_filter
+
+    scores = torch.randn(8, 1000, generator=torch.Generator().manual_seed(6))
+    scores = scores * torch.linspace(0.5, 8, 8)[:, None]  # row 0 nearly flat, row 7 very peaked
+    for p in (0.1, 0.5, 0.9, 0.99):
+        ours = top_p_filter(scores, p)
+        theirs = TopPLogitsWarper(p)(None, scores.clone())
+        assert torch.equal(ours.isinf(), theirs.isinf())
+        print(f"\n  top_p {p}: tokens kept per row, flat to peaked: {ours.isfinite().sum(-1).tolist()}")
+
+
+def test_top_p_adapts_to_confidence():
+    from fishgpt.generate import top_p_filter
+
+    probs = torch.tensor([[0.5, 0.3, 0.15, 0.05], [0.26, 0.25, 0.25, 0.24]])
+    kept = top_p_filter(probs.log(), 0.7).isfinite()
+    assert kept.tolist() == [[True, True, False, False], [True, True, True, False]]  # 0.5+0.3 vs 0.26+0.25+0.25
+    assert top_p_filter(probs.log(), 1e-9).isfinite().sum(-1).tolist() == [1, 1]  # the top token always stays
+    assert top_p_filter(probs.log(), 1.0).isfinite().all()
+
+
+@pytest.mark.parametrize("p", [0.0, -0.1, 1.5])
+def test_bad_top_p_is_refused(p):
+    model = tiny_model()
+    with pytest.raises(ValueError, match="top_p"):
+        generate(model, torch.zeros(1, 3, dtype=torch.long), 2, temperature=1.0, top_p=p)
 
 
 @pytest.mark.slow
