@@ -6,6 +6,8 @@ the real datasets over the network.
 
 import random
 import shutil
+from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,7 +17,15 @@ import pytest
 
 from fishgpt.config import fish_m, fish_s, qwen35_08b
 from fishgpt.data.hub import HubError, HubStore, LocalStore
-from fishgpt.data.pretrain import CORPUS_REPO, CORPUS_REVISION, PRETRAIN_INPUTS, stage1, tokenize_parquet
+from fishgpt.data.pretrain import (
+    CORPUS_REPO,
+    CORPUS_REVISION,
+    PRETRAIN_INPUTS,
+    shuffle_order,
+    stage1,
+    stage2,
+    tokenize_parquet,
+)
 from fishgpt.data.tokenizer import (
     EOS_ID,
     IM_END_ID,
@@ -189,3 +199,106 @@ def test_real_fineweb_documents_round_trip():
         texts = pq.ParquetFile(f).read_row_group(0, columns=["text"]).column("text").to_pylist()
     for text, ids in zip(texts, encode(texts)):
         assert decode(ids) == text and min(ids) > IM_END_ID
+
+
+# ---- pretraining, stage 2 -----------------------------------------------------------------
+
+
+class FlakyStore(LocalStore):
+    """A LocalStore that records each upload and fails on upload number `fail_at`."""
+
+    def __init__(self, root, fail_at=None):
+        super().__init__(root)
+        self.fail_at, self.attempts, self.uploaded = fail_at, 0, []
+
+    def upload(self, local, path):
+        self.attempts += 1
+        if self.attempts == self.fail_at:
+            raise HubError("connection dropped")
+        super().upload(local, path)
+        self.uploaded.append(path)
+
+
+def as_docs(tokens):
+    """Split a token stream after each <|endoftext|> into documents (tuples, EOS included)."""
+    ends = np.flatnonzero(tokens == EOS_ID) + 1
+    return [tuple(d.tolist()) for d in np.split(tokens, ends) if len(d)]
+
+
+def stream_docs(store, tmp_path, manifest, split):
+    shards = [store.download(s["file"], tmp_path / "read") for s in manifest["splits"][split]["shards"]]
+    return as_docs(np.concatenate([np.fromfile(p, dtype="<u2") for p in shards]))
+
+
+def all_stage1_docs(store, tmp_path, inputs):
+    docs = Counter()
+    for source, filename in inputs:
+        stem = filename.removesuffix(".parquet")
+        tokens = np.fromfile(store.download(f"tokenized/{source}/{stem}.tokens.bin", tmp_path / "s1"), dtype="<u2")
+        offsets = np.load(store.download(f"tokenized/{source}/{stem}.offsets.npy", tmp_path / "s1"))
+        docs.update(tuple(tokens[a:b].tolist()) for a, b in zip(offsets[:-1], offsets[1:]))
+    return docs
+
+
+def tokenized_store(tmp_path, name="repo", inputs=None, fetch=None):
+    if inputs is None:
+        inputs, fetch, _ = fake_corpus(tmp_path)
+    store = LocalStore(tmp_path / name)
+    stage1(store, tmp_path / f"{name}-w1", inputs, fetch=fetch, log=lambda *a: None)
+    return store, inputs, fetch
+
+
+def test_shuffle_order_is_pinned():
+    assert shuffle_order(0, [3, 2]).tolist() == [[1, 1], [0, 1], [0, 2], [1, 0], [0, 0]]
+    assert shuffle_order(1, [3, 2]).tolist() == [[0, 1], [0, 2], [1, 0], [0, 0], [1, 1]]
+
+
+def test_stage2_keeps_every_document_exactly_once(tmp_path):
+    store, inputs, _ = tokenized_store(tmp_path)  # includes a 1,500-token document (Review focus 2)
+    m = stage2(store, tmp_path / "w2", inputs, seed=0, val_tokens=200, shard_tokens=500, log=lambda *a: None)
+    train, val = stream_docs(store, tmp_path, m, "train"), stream_docs(store, tmp_path, m, "val")
+    assert Counter(train) + Counter(val) == all_stage1_docs(store, tmp_path, inputs)
+    assert not set(train) & set(val)
+    assert max(len(d) for d in train + val) > 1500  # the long document came through whole
+    shards = m["splits"]["train"]["shards"]
+    assert all(s["tokens"] == 500 for s in shards[:-1]) and 0 < shards[-1]["tokens"] <= 500
+    assert m["splits"]["val"]["tokens"] >= 200 and m["seed"] == 0 and m["tokenizer"] == tokenizer_info()
+    assert m["splits"]["train"]["tokens"] == sum(s["tokens"] for s in shards)
+    assert m["splits"]["train"]["documents"] + m["splits"]["val"]["documents"] == 3 * 40 + 1
+
+
+def test_stage2_spreads_a_sorted_input(tmp_path):
+    store, inputs, _ = tokenized_store(tmp_path)  # input 0 was written in sorted order
+    m = stage2(store, tmp_path / "w2", inputs, seed=0, val_tokens=200, shard_tokens=500, log=lambda *a: None)
+    texts = [decode(list(d[:-1])) for d in stream_docs(store, tmp_path, m, "train")]
+    labels = [int(t.split()[3]) for t in texts if t.startswith("input 0 ")]
+    rising = sum(a < b for a, b in zip(labels, labels[1:])) / (len(labels) - 1)
+    assert 0.3 < rising < 0.7
+
+
+def test_stage2_is_deterministic_and_resumes(tmp_path):
+    a, inputs, fetch = tokenized_store(tmp_path, "a")
+    b, _, _ = tokenized_store(tmp_path, "b", inputs, fetch)
+    quiet = dict(seed=0, val_tokens=200, shard_tokens=500, log=lambda *x: None)
+    stage2(a, tmp_path / "wa", inputs, **quiet)
+    flaky = FlakyStore(b.root, fail_at=3)
+    with pytest.raises(HubError):
+        stage2(flaky, tmp_path / "wb", inputs, **quiet)
+    first = list(flaky.uploaded)
+    assert len(first) == 2
+    rerun = FlakyStore(b.root)
+    stage2(rerun, tmp_path / "wb2", inputs, **quiet)
+    assert not set(first) & set(rerun.uploaded)
+    files = sorted(p.relative_to(a.root) for p in (a.root / "pretrain").rglob("*") if p.is_file())
+    files = [f for f in files if f.name != "run_log.json"]
+    assert Path("pretrain/manifest.json") in files
+    for f in files:
+        assert (a.root / f).read_bytes() == (b.root / f).read_bytes(), f
+
+
+def test_stage2_refuses_before_stage1_finishes(tmp_path):  # Review focus 3
+    inputs, fetch, _ = fake_corpus(tmp_path)
+    store, _, _ = tokenized_store(tmp_path, "repo", inputs[:2], fetch)
+    with pytest.raises(FileNotFoundError, match="train-00002"):
+        stage2(store, tmp_path / "w2", inputs, val_tokens=200, shard_tokens=500, log=lambda *a: None)
+    assert not store.exists("pretrain/manifest.json")

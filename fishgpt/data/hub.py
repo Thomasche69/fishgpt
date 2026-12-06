@@ -53,6 +53,18 @@ class LocalStore:
         shutil.rmtree(self.root / prefix, ignore_errors=True)
 
 
+def append_run_log(store: Store, work: Path, path: str, entry: dict) -> None:
+    """Add one entry to a run log in the store (timings and dates, kept out of the manifests)."""
+    import json
+
+    entries = json.loads(store.download(path, work).read_text()) if store.exists(path) else []
+    entries.append(entry)
+    local = Path(work) / path
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_text(json.dumps(entries, indent=2) + "\n")
+    store.upload(local, path)
+
+
 def redact(text: str, secret: str | None) -> str:
     return text.replace(secret, "***") if secret else text
 
