@@ -22,7 +22,7 @@ The design and what the build found are in
 
 ```python
 from fishgpt import FishGPT, fish_s, describe
-model = FishGPT(fish_s())   # 88M parameters; fish_m() is 226M; qwen35_08b() is Qwen's exact shape
+model = FishGPT(fish_s())   # 87.5M parameters; fish_m() is 225.4M; qwen35_08b() is Qwen's exact shape
 print(describe(model))
 ```
 
@@ -35,7 +35,15 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/python -m pytest -m "not slow" # the quick ones only
 ```
 
-The GPU kernel check (`gpu_check.py`) runs on Colab, from the last cell of `colab.ipynb`.
+The GPU kernel check (`gpu_check.py`) runs on Colab, from the check-7 cell of `colab.ipynb`.
+
+## The training data
+
+`fishgpt/data/` prepares about 4.9B tokens of FineWeb-Edu and Cosmopedia for pretraining and
+smol-smoltalk for the chat stage, tokenized with SmolLM's tokenizer, shuffled, and stored in
+a private Hugging Face dataset. It runs once, on Colab's CPU runtime, with `prepare_data.py`
+(the "Prepare the data" cells of `colab.ipynb`); training runs then just download the
+finished files. The design is in `docs/superpowers/specs/2026-11-30-fishgpt-data-design.md`.
 
 ## On Colab (for real training runs)
 

@@ -446,3 +446,54 @@ def test_verify_catches_a_different_tokenizer(tmp_path, fake_dataset):
     path.write_text(json.dumps(m))
     with pytest.raises(VerifyError, match="different tokenizer"):
         verify(fake_dataset, tmp_path / "v")
+
+
+# ---- the command ----------------------------------------------------------------------------
+
+
+def test_cli_needs_the_repo_name(monkeypatch, capsys):
+    from prepare_data import main
+
+    monkeypatch.delenv("FISHGPT_DATA_REPO", raising=False)
+    assert main(["verify"]) == 2 and "FISHGPT_DATA_REPO" in capsys.readouterr().out
+
+
+def test_cli_refuses_when_the_disk_is_too_small(monkeypatch, tmp_path, capsys):  # Review focus 5
+    from prepare_data import main
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(total=100e9, used=90e9, free=10e9))
+    assert main(["tokenize"], store=LocalStore(tmp_path / "repo"), work=tmp_path) == 2
+    assert "30 GB" in capsys.readouterr().out
+
+
+def test_cli_rejects_unknown_commands(tmp_path):
+    from prepare_data import main
+
+    assert main(["train"], store=LocalStore(tmp_path / "repo"), work=tmp_path) == 2
+
+
+def test_cleanup_only_after_verify_passes(tmp_path, fake_dataset):
+    from prepare_data import main
+
+    shard = fake_dataset.root / "pretrain" / "train" / "00000.bin"
+    good = shard.read_bytes()
+    shard.write_bytes(good[:-2])
+    assert main(["cleanup"], store=fake_dataset, work=tmp_path / "w") == 1
+    assert fake_dataset.exists("tokenized/src0/train-00000.offsets.npy")
+    shard.write_bytes(good)
+    assert main(["cleanup"], store=fake_dataset, work=tmp_path / "w2") == 0
+    assert not list((fake_dataset.root / "tokenized").rglob("*"))
+
+
+def test_cli_hides_the_token_in_unexpected_errors(monkeypatch, tmp_path, capsys):
+    import prepare_data
+
+    monkeypatch.setenv("HF_TOKEN", "hf_SECRET123")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("something odd with hf_SECRET123 in it")
+
+    monkeypatch.setattr(prepare_data, "build_chat", boom)
+    assert prepare_data.main(["chat"], store=LocalStore(tmp_path / "repo"), work=tmp_path) == 1
+    out = capsys.readouterr().out
+    assert "something odd" in out and "hf_SECRET123" not in out
