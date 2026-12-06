@@ -114,7 +114,7 @@ class FishGPT(nn.Module):
         """Next-token cross-entropy, plus mtp_weight x the token-after-next loss if asked for.
 
         The output layer's scores (one per vocabulary entry, for every token) are by far the
-        biggest tensor in training: batch 8 x 1024 tokens x 50,304 entries is 1.6 GB in fp32,
+        biggest tensor in training: batch 8 x 1024 tokens x 49,152 entries is 1.6 GB in fp32,
         and cross-entropy keeps more copies for the backward pass. So the loss is computed
         `chunk_tokens` tokens at a time, and each chunk's scores are recomputed during the
         backward pass instead of kept. Same result, a fraction of the memory.

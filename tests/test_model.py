@@ -215,5 +215,5 @@ def test_fish_s_memorizes_one_batch():
             print(f"\n  step {step:3d}: next-token loss {parts['main'].item():.3f}, MTP loss {parts['mtp'].item():.3f}")
         if parts["main"].item() < 0.05 and parts["mtp"].item() < 0.05:
             break
-    print(f"  started at {history[0]:.2f} (chance: ln(50304) = 10.83), ended at {history[-1]:.3f} after {len(history) - 1} steps on {device}")
+    print(f"  started at {history[0]:.2f} (chance: ln(49152) = 10.80), ended at {history[-1]:.3f} after {len(history) - 1} steps on {device}")
     assert history[-1] < 0.1

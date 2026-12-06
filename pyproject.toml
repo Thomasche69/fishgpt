@@ -1,4 +1,4 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-markers = ["slow: needs Qwen's weights or runs for minutes"]
+markers = ["slow: needs Qwen's weights, downloads from Hugging Face, or runs for minutes"]

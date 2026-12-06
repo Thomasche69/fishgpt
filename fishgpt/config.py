@@ -85,7 +85,7 @@ def qwen35_08b(**overrides) -> FishConfig:
     return FishConfig(**overrides)
 
 
-def scaled(hidden_size: int, num_layers: int, vocab_size: int = 50304, **overrides) -> FishConfig:
+def scaled(hidden_size: int, num_layers: int, vocab_size: int = 49152, **overrides) -> FishConfig:
     """The Qwen3.5 design at a different width and depth, keeping Qwen's proportions.
 
     Head sizes stay at 128 (DeltaNet) and 256 (attention). DeltaNet key and value width and
@@ -110,7 +110,7 @@ def scaled(hidden_size: int, num_layers: int, vocab_size: int = 50304, **overrid
 
 
 def fish_s(**overrides) -> FishConfig:
-    """First training runs: width 512, 12 layers (about 88M parameters with GPT-2's vocabulary)."""
+    """First training runs: width 512, 12 layers (SmolLM's 49,152-entry vocabulary)."""
     return scaled(512, 12, **overrides)
 
 

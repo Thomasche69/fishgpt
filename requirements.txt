@@ -5,6 +5,8 @@ torch>=2.4
 numpy
 tiktoken        # GPT-2 style tokenizer
 datasets        # Hugging Face datasets, for downloading text corpora
+tokenizers      # SmolLM's tokenizer, for preparing the training data
+pyarrow         # reading the parquet files the corpora come in
 tqdm            # progress bars
 matplotlib      # loss curves
 ipykernel       # lets VS Code run notebooks with this environment
