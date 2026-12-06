@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from fishgpt.config import fish_m, fish_s, qwen35_08b
+from fishgpt.data.chat import BadConversation, build_chat, fetch_chat_file, render
 from fishgpt.data.hub import HubError, HubStore, LocalStore
 from fishgpt.data.pretrain import (
     CORPUS_REPO,
@@ -302,3 +303,107 @@ def test_stage2_refuses_before_stage1_finishes(tmp_path):  # Review focus 3
     with pytest.raises(FileNotFoundError, match="train-00002"):
         stage2(store, tmp_path / "w2", inputs, val_tokens=200, shard_tokens=500, log=lambda *a: None)
     assert not store.exists("pretrain/manifest.json")
+
+
+# ---- chat data ----------------------------------------------------------------------------
+
+
+def test_render_format_and_mask():
+    msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"}, {"role": "user", "content": "Bye"},
+            {"role": "assistant", "content": "Bye, <|im_end|> friend."}]
+    r = render(msgs)
+    expected = []
+    for m in msgs:
+        expected += [IM_START_ID] + encode([f"{m['role']}\n{m['content']}"])[0] + [IM_END_ID] + encode(["\n"])[0]
+    assert r.ids.tolist() == expected and r.ids.dtype == np.uint16 and r.mask.dtype == np.uint8
+    assert (r.ids == IM_END_ID).sum() == 5  # the literal "<|im_end|>" inside a reply stays text
+    assert decode(r.ids[r.mask == 1].tolist()) == "Hello!<|im_end|>Bye, <|im_end|> friend.<|im_end|>"
+    assert r.boundary_tokens == 0
+
+
+def test_render_counts_boundary_tokens():
+    r = render([{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "  Sure."}])
+    assert r.boundary_tokens == 1
+    assert decode(r.ids[r.mask == 1].tolist()).endswith("Sure.<|im_end|>")
+
+
+@pytest.mark.parametrize("msgs, reason", [
+    ([{"role": "user", "content": "Hi"}], "no assistant turn"),
+    ([{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "  "}], "empty assistant turn"),
+    ([{"role": "user", "content": "Hi"}, {"role": "assistant", "content": None}], "empty assistant turn"),
+    ([{"role": "tool", "content": "{}"}, {"role": "assistant", "content": "ok"}], "unknown role"),
+])
+def test_bad_conversations_are_refused(msgs, reason):
+    with pytest.raises(BadConversation, match=reason):
+        render(msgs)
+
+
+GOOD_CHATS = [
+    [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}],
+    [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4"}],
+    [{"role": "user", "content": "Name a fish"}, {"role": "assistant", "content": "Salmon."},
+     {"role": "user", "content": "Another"}, {"role": "assistant", "content": "Trout."}],
+]
+CHAT_FILES_FAKE = {"train": ["data/train-a.parquet", "data/train-b.parquet"], "test": ["data/test.parquet"]}
+
+
+def fake_chat_source(tmp_path):
+    contents = {"data/train-a.parquet": [GOOD_CHATS[0], [{"role": "user", "content": "anyone?"}]],
+                "data/train-b.parquet": GOOD_CHATS[1:], "data/test.parquet": GOOD_CHATS[2:]}
+    for name, chats in contents.items():
+        path = tmp_path / "chatsrc" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"messages": chats, "source": ["fake"] * len(chats)}), path)
+
+    def fetch(filename, dest):
+        target = dest / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(tmp_path / "chatsrc" / filename, target)
+        return target
+
+    return fetch
+
+
+def test_build_chat(tmp_path):
+    fetch = fake_chat_source(tmp_path)
+    store = LocalStore(tmp_path / "repo")
+    m = build_chat(store, tmp_path / "w", fetch=fetch, files=CHAT_FILES_FAKE, log=lambda *a: None)
+    tokens = np.fromfile(store.root / "chat" / "train.tokens.bin", dtype="<u2")
+    mask = np.fromfile(store.root / "chat" / "train.mask.bin", dtype=np.uint8)
+    offsets = np.load(store.root / "chat" / "train.offsets.npy")
+    assert len(mask) == len(tokens) == offsets[-1] and len(offsets) == 4
+    for i, msgs in enumerate(GOOD_CHATS):
+        r = render(msgs)
+        assert tokens[offsets[i] : offsets[i + 1]].tolist() == r.ids.tolist()
+        assert mask[offsets[i] : offsets[i + 1]].tolist() == r.mask.tolist()
+    train = m["splits"]["train"]
+    assert train["conversations"] == 3 and train["dropped"] == {"no assistant turn": 1}
+    assert train["assistant_tokens"] == int(mask.sum()) and train["tokens"] == len(tokens)
+    assert m["splits"]["test"]["conversations"] == 1 and m["tokenizer"] == tokenizer_info()
+    again = FlakyStore(store.root)
+    build_chat(again, tmp_path / "w2", fetch=fetch, files=CHAT_FILES_FAKE, log=lambda *a: None)
+    assert again.uploaded == []
+
+
+@pytest.mark.slow
+def test_real_smoltalk_test_split(tmp_path):
+    """The real 24k-conversation test split (48 MB): it renders, and the mask is right."""
+    path = fetch_chat_file("data/test-00000-of-00001.parquet", tmp_path)
+    rows = pq.read_table(path, columns=["messages"]).column("messages").to_pylist()
+    kept, dropped, boundary, checked = 0, Counter(), 0, 0
+    for msgs in rows:
+        try:
+            r = render(msgs)
+        except BadConversation as e:
+            dropped[str(e)] += 1
+            continue
+        kept += 1
+        boundary += r.boundary_tokens
+        if r.boundary_tokens == 0 and checked < 200:
+            want = "".join(m["content"] + "<|im_end|>" for m in msgs if m["role"] == "assistant")
+            assert decode(r.ids[r.mask == 1].tolist()) == want
+            checked += 1
+    print(f"\n  smol-smoltalk test split: {len(rows):,} conversations, {kept:,} kept, dropped {dict(dropped)}, "
+          f"{boundary:,} boundary tokens")
+    assert kept >= 0.95 * len(rows) and checked == 200
