@@ -4,12 +4,18 @@ Everything runs on tiny fake inputs in a temporary folder; the `slow` tests read
 the real datasets over the network.
 """
 
+import random
+import shutil
 from types import SimpleNamespace
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from fishgpt.config import fish_m, fish_s, qwen35_08b
 from fishgpt.data.hub import HubError, HubStore, LocalStore
+from fishgpt.data.pretrain import CORPUS_REPO, CORPUS_REVISION, PRETRAIN_INPUTS, stage1, tokenize_parquet
 from fishgpt.data.tokenizer import (
     EOS_ID,
     IM_END_ID,
@@ -101,3 +107,85 @@ def test_hub_store_needs_a_token(monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     with pytest.raises(HubError, match="HF_TOKEN is not set"):
         HubStore("someone/fishgpt-data")
+
+
+# ---- pretraining, stage 1 -----------------------------------------------------------------
+
+
+def write_parquet(path, texts):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"text": pa.array(texts, type=pa.string())}), path, row_group_size=3)
+
+
+def fake_corpus(tmp_path, n_inputs=3, docs=40, sorted_input=0, long_doc_input=2):
+    """Small parquet inputs shaped like the real corpus files, and a fetch() that serves them.
+
+    Documents read "input <i> document <jjj> word word ...". The input `sorted_input` is written
+    in order (like FineWeb-Edu, which is sorted by crawl and address); the others are shuffled.
+    The input `long_doc_input` also gets one document of about 1,500 tokens.
+    """
+    inputs, calls = [], []
+    for i in range(n_inputs):
+        source, filename = f"src{i % 2}", f"train-{i:05d}.parquet"
+        texts = [f"input {i} document {j:03d} " + "word " * (j % 7) for j in range(docs)]
+        if i != sorted_input:
+            random.Random(i).shuffle(texts)
+        if i == long_doc_input:
+            texts.append("long " * 1500)
+        write_parquet(tmp_path / "corpus" / source / filename, texts)
+        inputs.append((source, filename))
+
+    def fetch(source, filename, dest):
+        calls.append(filename)
+        target = dest / source / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(tmp_path / "corpus" / source / filename, target)
+        return target
+
+    return inputs, fetch, calls
+
+
+def test_tokenize_parquet(tmp_path):
+    texts = TRICKY + ["", None, "last one"]
+    write_parquet(tmp_path / "in.parquet", texts)
+    tokens_path, offsets_path, stats = tokenize_parquet(tmp_path / "in.parquet", tmp_path / "out", "in")
+    tokens, offsets = np.fromfile(tokens_path, dtype="<u2"), np.load(offsets_path)
+    kept = [t for t in texts if t]  # Review focus 1: empty and missing documents are skipped
+    assert stats == {"documents": len(kept), "tokens": len(tokens), "skipped_empty": 2}
+    assert offsets.dtype == np.int64 and offsets[0] == 0 and offsets[-1] == len(tokens)
+    assert len(offsets) == len(kept) + 1 and (tokens == EOS_ID).sum() == len(kept)
+    for i, text in enumerate(kept):
+        doc = tokens[offsets[i] : offsets[i + 1]]
+        assert doc[-1] == EOS_ID and decode(doc[:-1].tolist()) == text
+
+
+def test_stage1_resumes_after_a_failure(tmp_path):
+    store = LocalStore(tmp_path / "repo")
+    inputs, fetch, calls = fake_corpus(tmp_path)
+
+    def broken(source, filename, dest):
+        if filename == inputs[1][1]:
+            raise ConnectionError("runtime disconnected")
+        return fetch(source, filename, dest)
+
+    with pytest.raises(ConnectionError):
+        stage1(store, tmp_path / "work", inputs, fetch=broken)
+    assert store.exists("tokenized/src0/train-00000.offsets.npy")
+    assert not store.exists("tokenized/src1/train-00001.offsets.npy")
+    calls.clear()
+    stage1(store, tmp_path / "work2", inputs, fetch=fetch)  # a fresh runtime
+    assert calls == ["train-00001.parquet", "train-00002.parquet"]
+    assert not list((tmp_path / "work2").rglob("*.parquet"))
+
+
+@pytest.mark.slow
+def test_real_fineweb_documents_round_trip():
+    """One row group (about 1,000 documents) of the first pinned FineWeb-Edu file."""
+    from huggingface_hub import HfFileSystem
+
+    source, filename = PRETRAIN_INPUTS[0]
+    path = f"datasets/{CORPUS_REPO}@{CORPUS_REVISION}/{source}/{filename}"
+    with HfFileSystem().open(path, block_size=2**20) as f:
+        texts = pq.ParquetFile(f).read_row_group(0, columns=["text"]).column("text").to_pylist()
+    for text, ids in zip(texts, encode(texts)):
+        assert decode(ids) == text and min(ids) > IM_END_ID
