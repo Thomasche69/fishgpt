@@ -18,7 +18,8 @@ import pytest
 
 from fishgpt.config import fish_m, fish_s, qwen35_08b
 from fishgpt.data.chat import BadConversation, build_chat, fetch_chat_file, render
-from fishgpt.data.hub import HubError, HubStore, LocalStore
+from fishgpt.data import hub
+from fishgpt.data.hub import HubError, HubStore, LocalStore, redact
 from fishgpt.data.shards import VerifyError, verify
 from fishgpt.data.pretrain import (
     CORPUS_REPO,
@@ -122,6 +123,116 @@ def test_hub_store_needs_a_token(monkeypatch):
         HubStore("someone/fishgpt-data")
 
 
+class HiddenRepoApi:
+    """Behaves like HfApi on a repo the token can't see (rejected token, wrong name): the real
+    file_exists quietly answers False there, while every other call fails with `status`."""
+
+    def __init__(self, status):
+        self.status = status
+
+    def file_exists(self, *args, **kwargs):
+        return False
+
+    def __getattr__(self, name):
+        def fail(*args, **kwargs):
+            raise FakeHTTPError(self.status)
+
+        return fail
+
+
+@pytest.mark.parametrize("status, words", [(401, "doesn't accept"), (404, "not found, or not visible")])
+def test_hub_exists_reports_a_repo_it_cannot_see(status, words):  # Review focus 4
+    store = HubStore("someone/fishgpt-data", token="hf_SECRET123", api=HiddenRepoApi(status))
+    with pytest.raises(HubError, match=words):
+        store.exists("pretrain/manifest.json")
+
+
+class OneFileApi:
+    """A visible repo holding one 3-byte file, x/a.bin."""
+
+    def get_paths_info(self, repo_id, paths, repo_type):
+        return [SimpleNamespace(path=p, size=3) for p in paths if p == "x/a.bin"]
+
+
+def test_hub_exists_and_size_on_a_visible_repo():
+    store = HubStore("someone/fishgpt-data", token="hf_SECRET123", api=OneFileApi())
+    assert store.exists("x/a.bin") and store.size("x/a.bin") == 3
+    assert not store.exists("x/b.bin") and store.size("x/b.bin") is None
+
+
+class WriteCheckApi:
+    def __init__(self, status=None):
+        self.status, self.calls = status, []
+
+    def auth_check(self, repo_id, **kwargs):
+        self.calls.append((repo_id, kwargs))
+        if self.status:
+            raise FakeHTTPError(self.status)
+
+
+def test_hub_write_check():
+    api = WriteCheckApi()
+    HubStore("someone/fishgpt-data", token="hf_SECRET123", api=api).check_write()
+    assert api.calls == [("someone/fishgpt-data", {"repo_type": "dataset", "write": True})]
+
+
+@pytest.mark.parametrize("status", [403, 404])  # the Hub answers a token without write access with either
+def test_hub_write_check_explains_a_read_only_token(status):
+    store = HubStore("someone/fishgpt-data", token="hf_SECRET123", api=WriteCheckApi(status))
+    with pytest.raises(HubError, match="can't write to someone/fishgpt-data") as e:
+        store.check_write()
+    assert "hf_SECRET123" not in str(e.value)
+
+
+def test_hub_store_strips_the_token_and_hides_it(monkeypatch):  # a secret saved with a trailing newline
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda token: SimpleNamespace(token=token))
+    assert HubStore("someone/fishgpt-data", token="hf_SECRET123\n").api.token == "hf_SECRET123"
+    store = HubStore("someone/fishgpt-data", token="hf_SECRET123\r\n", api=FailingApi(401))
+    with pytest.raises(HubError) as e:
+        store.size("x/a.bin")
+    assert "hf_SECRET123" not in str(e.value)
+    assert redact("Bearer hf_SECRET123 refused", "hf_SECRET123\n") == "Bearer *** refused"
+
+
+class SometimesFailingApi:
+    """upload_file fails with make_error() the first `failures` times, then works."""
+
+    def __init__(self, make_error, failures):
+        self.make_error, self.failures, self.uploads = make_error, failures, 0
+
+    def upload_file(self, **kwargs):
+        self.uploads += 1
+        if self.uploads <= self.failures:
+            raise self.make_error()
+
+
+@pytest.mark.parametrize("make_error", [lambda: FakeHTTPError(503), lambda: ConnectionError("connection reset")])
+def test_hub_retries_passing_failures(tmp_path, capsys, make_error):
+    f = tmp_path / "a.bin"
+    f.write_bytes(b"abc")
+    waits, api = [], SometimesFailingApi(make_error, failures=2)
+    HubStore("someone/fishgpt-data", token="hf_SECRET123", api=api, sleep=waits.append).upload(f, "x/a.bin")
+    assert api.uploads == 3 and waits == list(hub.RETRY_DELAYS[:2])
+    assert "trying again" in capsys.readouterr().out
+
+
+def test_hub_gives_up_after_its_retries_and_never_retries_a_refusal(tmp_path):
+    f = tmp_path / "a.bin"
+    f.write_bytes(b"abc")
+    waits = []
+    api = SometimesFailingApi(lambda: FakeHTTPError(503), failures=99)
+    with pytest.raises(HubError, match="request failed"):
+        HubStore("someone/fishgpt-data", token="hf_SECRET123", api=api, sleep=waits.append).upload(f, "x/a.bin")
+    assert waits == list(hub.RETRY_DELAYS) and api.uploads == len(hub.RETRY_DELAYS) + 1
+    waits.clear()
+    api = SometimesFailingApi(lambda: FakeHTTPError(403), failures=99)
+    with pytest.raises(HubError, match="can't write"):
+        HubStore("someone/fishgpt-data", token="hf_SECRET123", api=api, sleep=waits.append).upload(f, "x/a.bin")
+    assert waits == [] and api.uploads == 1
+
+
 # ---- pretraining, stage 1 -----------------------------------------------------------------
 
 
@@ -189,6 +300,19 @@ def test_stage1_resumes_after_a_failure(tmp_path):
     stage1(store, tmp_path / "work2", inputs, fetch=fetch)  # a fresh runtime
     assert calls == ["train-00001.parquet", "train-00002.parquet"]
     assert not list((tmp_path / "work2").rglob("*.parquet"))
+
+
+def test_stage1_reuses_finished_tokenizing_after_an_upload_fails(tmp_path):
+    inputs, fetch, calls = fake_corpus(tmp_path)
+    store = FlakyStore(tmp_path / "repo", fail_at=1)  # the very first upload fails
+    with pytest.raises(HubError):
+        stage1(store, tmp_path / "work", inputs, fetch=fetch, log=lambda *a: None)
+    calls.clear()
+    stage1(store, tmp_path / "work", inputs, fetch=fetch, log=lambda *a: None)  # same runtime, same disk
+    assert calls == ["train-00001.parquet", "train-00002.parquet"]  # input 0 is uploaded, not redone
+    fresh = LocalStore(tmp_path / "fresh")
+    stage1(fresh, tmp_path / "fresh-work", inputs, fetch=fetch, log=lambda *a: None)
+    assert all_stage1_docs(store, tmp_path / "a", inputs) == all_stage1_docs(fresh, tmp_path / "b", inputs)
 
 
 @pytest.mark.slow
@@ -464,6 +588,32 @@ def test_cli_refuses_when_the_disk_is_too_small(monkeypatch, tmp_path, capsys): 
     monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(total=100e9, used=90e9, free=10e9))
     assert main(["tokenize"], store=LocalStore(tmp_path / "repo"), work=tmp_path) == 2
     assert "30 GB" in capsys.readouterr().out
+
+
+def test_cli_refuses_the_placeholder_repo_name(monkeypatch, tmp_path, capsys):
+    from prepare_data import main
+
+    monkeypatch.setenv("FISHGPT_DATA_REPO", "YOUR-HF-USERNAME/fishgpt-data")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    assert main(["verify"], work=tmp_path) == 2
+    assert "username" in capsys.readouterr().out
+
+
+class ReadOnlyStore(LocalStore):
+    def check_write(self):
+        raise HubError("HF_TOKEN can't write to someone/fishgpt-data")
+
+
+@pytest.mark.parametrize("command", ["tokenize", "mix", "chat", "cleanup"])
+def test_cli_checks_write_access_before_any_work(monkeypatch, tmp_path, capsys, command):  # Review focus 4
+    import prepare_data
+
+    ran = []
+    for name in ("stage1", "stage2", "build_chat", "verify"):
+        monkeypatch.setattr(prepare_data, name, lambda *a, **k: ran.append(1))
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(total=200e9, used=0, free=200e9))
+    assert prepare_data.main([command], store=ReadOnlyStore(tmp_path / "repo"), work=tmp_path / "w") == 1
+    assert ran == [] and "can't write" in capsys.readouterr().out
 
 
 def test_cli_rejects_unknown_commands(tmp_path):

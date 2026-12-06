@@ -7,7 +7,8 @@
     !python -u prepare_data.py cleanup    # verify, then delete tokenized/ for good (frees ~10 GB)
 
 The dataset repo comes from FISHGPT_DATA_REPO and the token from HF_TOKEN, both set by the
-notebook's setup cell. The token is never put on a command line or printed.
+notebook's setup cell. The token is never put on a command line or printed. Every command
+except verify first checks that the token can write to the repo.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from fishgpt.data.pretrain import stage1, stage2
 from fishgpt.data.shards import VerifyError, verify
 
 COMMANDS = ("tokenize", "mix", "chat", "verify", "cleanup")
+WRITES = ("tokenize", "mix", "chat", "cleanup")
+PLACEHOLDER = "YOUR-HF-USERNAME"
 MIN_FREE_GB = 30
 
 
@@ -43,6 +46,9 @@ def main(argv: list[str], store=None, work: Path | None = None) -> int:
         if not repo:
             print("Set FISHGPT_DATA_REPO (the setup cell does this)")
             return 2
+        if PLACEHOLDER in repo:
+            print(f"The setup cell still says {PLACEHOLDER}: put your Hugging Face username there and rerun it")
+            return 2
     work = Path(work) if work is not None else default_work()
     work.mkdir(parents=True, exist_ok=True)
     if command in ("tokenize", "mix"):
@@ -54,6 +60,8 @@ def main(argv: list[str], store=None, work: Path | None = None) -> int:
     try:
         if store is None:
             store = HubStore(repo)
+        if command in WRITES:
+            store.check_write()  # now, not after an hour's work
         start = time.perf_counter()
         if command == "tokenize":
             done = stage1(store, work)

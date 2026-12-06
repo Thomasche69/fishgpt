@@ -90,16 +90,24 @@ def stage1(store: Store, work: Path, inputs=PRETRAIN_INPUTS, fetch=fetch_corpus_
             log(f"{source}/{filename}: already tokenized, skipping")
             continue
         start = time.perf_counter()
-        log(f"{source}/{filename}: downloading")
-        parquet = fetch(source, filename, work / "download")
-        log(f"{source}/{filename}: tokenizing")
-        tokens, offsets, stats = tokenize_parquet(parquet, work / "tokenized" / source, stem)
-        parquet.unlink()
+        out_dir = work / "tokenized" / source
+        tokens, offsets = out_dir / f"{stem}.tokens.bin", out_dir / f"{stem}.offsets.npy"
+        if tokens.is_file() and offsets.is_file():  # finished on this disk before an upload failed
+            log(f"{source}/{filename}: already tokenized on this disk, uploading")
+            ends = np.load(offsets)
+            stats = {"documents": len(ends) - 1, "tokens": int(ends[-1]), "skipped_empty": None}
+        else:
+            log(f"{source}/{filename}: downloading")
+            parquet = fetch(source, filename, work / "download")
+            log(f"{source}/{filename}: tokenizing")
+            tokens, offsets, stats = tokenize_parquet(parquet, out_dir, stem)
+            parquet.unlink()
         store.upload(tokens, f"{remote}.tokens.bin")
         store.upload(offsets, f"{remote}.offsets.npy")
         seconds = time.perf_counter() - start
-        log(f"{source}/{filename}: {stats['documents']:,} documents, {stats['tokens']:,} tokens "
-            f"({stats['skipped_empty']} empty skipped), {seconds / 60:.1f} min")
+        skipped = "" if stats["skipped_empty"] is None else f" ({stats['skipped_empty']} empty skipped)"
+        log(f"{source}/{filename}: {stats['documents']:,} documents, {stats['tokens']:,} tokens"
+            f"{skipped}, {seconds / 60:.1f} min")
         done.append({"input": f"{source}/{filename}", "seconds": round(seconds, 1), **stats})
     return done
 
