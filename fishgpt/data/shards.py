@@ -1,0 +1,129 @@
+"""Reading the prepared data, and `verify`: check every file against its manifest and show samples.
+
+verify is meant to run from a fresh runtime, so it checks what's actually in the dataset repo,
+not what happens to be left on a local disk.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+
+from .hub import Store
+from .tokenizer import EOS_ID, VOCAB_SIZE, decode, tokenizer_info
+
+
+class VerifyError(RuntimeError):
+    pass
+
+
+def read_tokens(path: Path, dtype=np.uint16) -> np.memmap:
+    return np.memmap(path, dtype=np.dtype(dtype).newbyteorder("<"), mode="r")
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _checked(store: Store, work: Path, remote: str, sha256: str) -> Path:
+    local = store.download(remote, work)
+    if _sha256(local) != sha256:
+        raise VerifyError(f"{remote}: checksum doesn't match the manifest (the file is damaged or was changed)")
+    return local
+
+
+def _manifest(store: Store, work: Path, name: str, step: str) -> dict:
+    path = f"{name}/manifest.json"
+    if not store.exists(path):
+        raise VerifyError(f"{path} is missing: run the {step} step first")
+    m = json.loads(store.download(path, work).read_text())
+    if m["tokenizer"]["sha256"] != tokenizer_info()["sha256"]:
+        raise VerifyError(f"{path}: data was made with a different tokenizer than the one fishgpt loads")
+    return m
+
+
+def _verify_pretrain(store: Store, work: Path, m: dict, lines: list[str]) -> dict[str, list[Path]]:
+    local = {}
+    for split in ("train", "val"):
+        s, eos, local[split] = m["splits"][split], 0, []
+        for shard in s["shards"]:
+            path = _checked(store, work, shard["file"], shard["sha256"])
+            tokens = read_tokens(path)
+            if len(tokens) != shard["tokens"]:
+                raise VerifyError(f"{shard['file']}: {len(tokens):,} tokens, the manifest says {shard['tokens']:,}")
+            if len(tokens) and int(tokens.max()) >= VOCAB_SIZE:
+                raise VerifyError(f"{shard['file']}: contains token IDs outside the {VOCAB_SIZE:,}-entry vocabulary")
+            eos += int(np.count_nonzero(tokens == EOS_ID))
+            local[split].append(path)
+        if eos != s["documents"]:
+            raise VerifyError(f"pretrain {split}: {eos:,} <|endoftext|> tokens but {s['documents']:,} documents")
+        per_source = ", ".join(f"{k} {v:,}" for k, v in s["tokens_per_source"].items())
+        lines.append(f"pretrain {split}: {s['documents']:,} documents, {s['tokens']:,} tokens in "
+                     f"{len(s['shards'])} shards ({per_source})")
+    full = [sh for sh in m["splits"]["train"]["shards"] if sh["tokens"] == m["splits"]["train"]["shards"][0]["tokens"]]
+    for source in m["splits"]["train"]["tokens_per_source"]:
+        shares = [sh["tokens_per_source"][source] / sh["tokens"] for sh in full]
+        lines.append(f"  share of {source} across the full training shards: {min(shares):.1%} to {max(shares):.1%}")
+    return local
+
+
+def _verify_chat(store: Store, work: Path, m: dict, lines: list[str]) -> dict[str, tuple]:
+    local = {}
+    for split, s in m["splits"].items():
+        paths = {Path(f["file"]).name: _checked(store, work, f["file"], f["sha256"]) for f in s["files"]}
+        tokens = read_tokens(paths[f"{split}.tokens.bin"])
+        mask = read_tokens(paths[f"{split}.mask.bin"], np.uint8)
+        offsets = np.load(paths[f"{split}.offsets.npy"])
+        if not (len(tokens) == len(mask) == offsets[-1] == s["tokens"]) or len(offsets) != s["conversations"] + 1:
+            raise VerifyError(f"chat {split}: tokens, mask and offsets don't line up with each other or the manifest")
+        if len(tokens) and int(tokens.max()) >= VOCAB_SIZE:
+            raise VerifyError(f"chat/{split}.tokens.bin: contains token IDs outside the vocabulary")
+        if int(mask.sum(dtype=np.int64)) != s["assistant_tokens"]:
+            raise VerifyError(f"chat/{split}.mask.bin: marks {int(mask.sum()):,} tokens, the manifest says {s['assistant_tokens']:,}")
+        lines.append(f"chat {split}: {s['conversations']:,} conversations, {s['tokens']:,} tokens "
+                     f"({s['assistant_tokens']:,} trained on), dropped {s['dropped'] or 'none'}, "
+                     f"{s['boundary_tokens']:,} boundary tokens")
+        local[split] = (tokens, mask, offsets)
+    return local
+
+
+def _show_conversation(tokens, mask) -> str:
+    """Decode a conversation with the trained-on parts wrapped in [[ ]]."""
+    edges = np.flatnonzero(np.diff(mask.astype(np.int8))) + 1
+    out = []
+    for run_tokens, run_mask in zip(np.split(np.asarray(tokens), edges), np.split(np.asarray(mask), edges)):
+        text = decode(run_tokens.tolist())
+        out.append(f"[[{text}]]" if run_mask[0] else text)
+    return "".join(out)
+
+
+def verify(store: Store, work: Path, samples: int = 3) -> str:
+    """Check every file against its manifest; return a report. Raises VerifyError on any problem."""
+    work = Path(work)
+    pretrain = _manifest(store, work, "pretrain", "mix")
+    chat = _manifest(store, work, "chat", "chat")
+    lines: list[str] = []
+    shards = _verify_pretrain(store, work, pretrain, lines)
+    conversations = _verify_chat(store, work, chat, lines)
+    lines.insert(0, "all checksums match; token counts, document counts and the chat mask agree with the manifests")
+
+    rng = np.random.default_rng(0)
+    for split in ("train", "val"):
+        for _ in range(samples):
+            tokens = read_tokens(shards[split][rng.integers(len(shards[split]))])
+            start = int(rng.integers(max(1, len(tokens) - 200)))
+            lines += [f"\n--- a random 200-token window from pretrain {split} ---", decode(tokens[start : start + 200].tolist())]
+    tokens, mask, offsets = conversations["train"]
+    for _ in range(samples):
+        i = int(rng.integers(len(offsets) - 1))
+        a, b = offsets[i], offsets[i + 1]
+        lines += [f"\n--- chat train conversation {i:,} ([[ ]] = what the model is trained to write) ---",
+                  _show_conversation(tokens[a:b], mask[a:b])]
+    return "\n".join(lines)

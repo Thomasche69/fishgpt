@@ -4,6 +4,7 @@ Everything runs on tiny fake inputs in a temporary folder; the `slow` tests read
 the real datasets over the network.
 """
 
+import json
 import random
 import shutil
 from collections import Counter
@@ -18,6 +19,7 @@ import pytest
 from fishgpt.config import fish_m, fish_s, qwen35_08b
 from fishgpt.data.chat import BadConversation, build_chat, fetch_chat_file, render
 from fishgpt.data.hub import HubError, HubStore, LocalStore
+from fishgpt.data.shards import VerifyError, verify
 from fishgpt.data.pretrain import (
     CORPUS_REPO,
     CORPUS_REVISION,
@@ -407,3 +409,40 @@ def test_real_smoltalk_test_split(tmp_path):
     print(f"\n  smol-smoltalk test split: {len(rows):,} conversations, {kept:,} kept, dropped {dict(dropped)}, "
           f"{boundary:,} boundary tokens")
     assert kept >= 0.95 * len(rows) and checked == 200
+
+
+# ---- verify -------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_dataset(tmp_path):
+    """Stage 1, stage 2 and the chat data, all on fakes, in one LocalStore."""
+    store, inputs, _ = tokenized_store(tmp_path, "dataset")
+    quiet = lambda *a: None  # noqa: E731
+    stage2(store, tmp_path / "fd-w2", inputs, seed=0, val_tokens=200, shard_tokens=500, log=quiet)
+    build_chat(store, tmp_path / "fd-w3", fetch=fake_chat_source(tmp_path), files=CHAT_FILES_FAKE, log=quiet)
+    return store
+
+
+def test_verify_passes_and_reports(tmp_path, fake_dataset):
+    report = verify(fake_dataset, tmp_path / "v")
+    print("\n" + report)
+    assert "all checksums match" in report and "[[" in report
+
+
+def test_verify_catches_a_corrupted_shard(tmp_path, fake_dataset):
+    shard = fake_dataset.root / "pretrain" / "train" / "00001.bin"
+    data = bytearray(shard.read_bytes())
+    data[10] ^= 1
+    shard.write_bytes(bytes(data))
+    with pytest.raises(VerifyError, match="00001.bin"):
+        verify(fake_dataset, tmp_path / "v")
+
+
+def test_verify_catches_a_different_tokenizer(tmp_path, fake_dataset):
+    path = fake_dataset.root / "pretrain" / "manifest.json"
+    m = json.loads(path.read_text())
+    m["tokenizer"]["sha256"] = "0" * 64
+    path.write_text(json.dumps(m))
+    with pytest.raises(VerifyError, match="different tokenizer"):
+        verify(fake_dataset, tmp_path / "v")
