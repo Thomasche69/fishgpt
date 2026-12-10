@@ -39,7 +39,7 @@ The GPU kernel check (`gpu_check.py`) runs on Colab, from the check-7 cell of `c
 
 ## The training data
 
-`fishgpt/data/` prepares about 4.9B tokens of FineWeb-Edu and Cosmopedia for pretraining and
+`fishgpt/data/` prepares about 4.4B tokens of FineWeb-Edu and Cosmopedia for pretraining and
 smol-smoltalk for the chat stage, tokenized with SmolLM's tokenizer, shuffled, and stored in
 a private Hugging Face dataset. It runs once, on Colab's CPU runtime, with `prepare_data.py`
 (the "Prepare the data" cells of `colab.ipynb`); training runs then just download the

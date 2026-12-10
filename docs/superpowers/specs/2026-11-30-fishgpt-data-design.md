@@ -121,7 +121,8 @@ From `HuggingFaceTB/smollm-corpus`:
 | `fineweb-edu-dedup` | educational web pages (234 files, ~940M tokens each, sorted by crawl date) | 4, evenly spread: 29, 88, 146, 205 | ~3.8B |
 | `cosmopedia-v2` | synthetic textbooks, blog posts and stories (104 files, ~270M tokens each) | 4, evenly spread: 13, 39, 65, 91 | ~1.1B |
 
-- The total is about **4.9B tokens**, roughly 78% web and 22% Cosmopedia.
+- The total is about **4.9B tokens**, roughly 78% web and 22% Cosmopedia. *(The real run
+  found 4.44B, 76% web: see "What the run found" below.)*
 - Spreading the FineWeb-Edu files across the list covers crawls from many years instead of
   only the earliest.
 - Only the `text` column is used.
@@ -293,6 +294,69 @@ On Colab, after the real run (`prepare_data.py verify`, from a fresh runtime):
 - Any detail not pinned down above that doesn't change the files the training loop will
   read.
 
+## What the run found (2026-12-10)
+
+The real run used code at 607d1d5, on a Colab High-RAM CPU runtime (8 vCPUs, 54.8 GB RAM).
+It ran tokenize, mix, chat, then verify, with verify in a fresh, empty folder so that it
+read only what was in the repo. Verify passed:
+- every checksum matched;
+- token counts, document counts and the chat mask agreed with the manifests;
+- the sample windows and conversations read correctly.
+
+**Pretraining tokens.** No file had an empty document.
+
+| file | documents | tokens | time |
+|---|---|---|---|
+| fineweb-edu-dedup 29 | 812,684 | 822,253,477 | 14.7 min |
+| fineweb-edu-dedup 88 | 812,684 | 811,697,903 | 13.8 min |
+| fineweb-edu-dedup 146 | 812,684 | 840,480,144 | 14.3 min |
+| fineweb-edu-dedup 205 | 812,683 | 880,227,991 | 15.3 min |
+| cosmopedia-v2 13 | 376,289 | 270,760,435 | 5.3 min |
+| cosmopedia-v2 39 | 376,289 | 270,817,789 | 6.6 min |
+| cosmopedia-v2 65 | 376,288 | 270,973,858 | 5.5 min |
+| cosmopedia-v2 91 | 376,288 | 271,092,440 | 5.3 min |
+| **total** | **4,755,889** | **4,438,304,037** | |
+
+- **Below the estimate.** Each FineWeb-Edu file came to 812–880M tokens with SmolLM's
+  tokenizer, not the ~940M estimated. So the total is **4.44B, not 4.9B**, and the mix is
+  75.6% web and 24.4% Cosmopedia.
+- **Validation:** the first 10,639 shuffled documents, 10,000,120 tokens in 1 shard.
+- **Training:** 4,745,250 documents, 4,428,303,917 tokens in 45 shards, about 8.9 GB as
+  `uint16`. Each full training shard is 24.1–24.8% Cosmopedia, so the shuffle mixed the two
+  sources evenly.
+
+**Chat.** No conversation was dropped, and no token straddled a mask boundary.
+- **Train:** 460,341 conversations, 412,965,502 tokens, of which 297,946,154 (72.1%) are
+  trained on.
+- **Test:** 24,229 conversations, 21,594,156 tokens, of which 15,630,227 (72.4%) are trained
+  on.
+
+**Time on the CPU runtime.** The whole run took 2 h 15 min and cost about 0.6 compute units.
+- tokenize: 81.2 min
+- mix: 26.1 min
+- chat: 24.7 min
+- verify: 2.9 min
+
+**Not done yet.** `cleanup`, the permanent purge of `tokenized/`, waits for the owner's OK.
+It needs a write token, so the simplest place to run it is a browser notebook, for example
+the first training session.
+
+**How it was run (Colab CLI).** These lessons apply to any later CLI-driven session.
+- **Token hand-off:** a kernel started from the CLI can't read Colab Secrets. The browser
+  also couldn't attach to a CLI-made VM on this account: `colab url` gave it a new runtime.
+  So the HF token came over locked. The VM made a one-time RSA key. A cell in a separate
+  browser notebook encrypted `HF_TOKEN` with the public half, and the owner pasted the
+  result. The VM unlocked it into a root-only file and deleted the key.
+- **Idle shutdown:** Colab shuts an idle CLI VM down after about 50 minutes.
+- **Dropped connections:** a long `colab exec` can lose its connection, and the cell then
+  stops.
+- **What worked:** running the job as a detached process on the VM, with a short
+  `colab exec` check-in from the Mac every 5 minutes. That kept the VM alive and showed
+  progress.
+- **Token permissions:** a fine-grained token's entry for one repo overrides its
+  account-wide access. An entry with no permissions ticked hides that repo, and Hugging Face
+  answers 404.
+
 ## For the next design (training)
 
 - Pretraining shards are read in order. A position in the data is (shard, offset), which
@@ -300,6 +364,7 @@ On Colab, after the real run (`prepare_data.py verify`, from a fresh runtime):
 - Context length: 42% of chat conversations don't fit in 1,024 tokens. At least the chat
   stage probably wants 2,048, and pretraining (or its last part) may need to match.
 - How long the `fish_s` run is depends on the speed test on the A100, G4 and H100 (with
-  the owner's OK for each session). 4.9B tokens are available.
+  the owner's OK for each session). 4.44B pretraining tokens are available (4.43B train,
+  10M validation).
 - Whether to mix some chat data into the end of pretraining.
-- GPU sessions download `pretrain/` (~10 GB) and `chat/` from Hugging Face at the start.
+- GPU sessions download `pretrain/` (~8.9 GB) and `chat/` from Hugging Face at the start.
