@@ -105,9 +105,17 @@ def pretrain_data(store, work: Path, cfg: TrainConfig, log) -> tuple[PretrainStr
     splits = load_manifest(store, work, "pretrain")["splits"]
 
     def stream(split: str) -> PretrainStream:
+        # Everything is downloaded (and checked) now, not as the run reaches it: a download mid-run
+        # would leave the GPU idle, and could fail while a checkpoint upload rewrites the repo's history.
         shards = splits[split]["shards"]
-        return PretrainStream([s["tokens"] for s in shards], lambda i: fetch(store, work, shards[i]),
-                              cfg.seq_len, cfg.micro_batch)
+        log(f"downloading and checking the {split} data: {len(shards)} shards, "
+            f"{sum(s['tokens'] for s in shards) * 2 / 1e9:.1f} GB")
+        paths = []
+        for i, shard in enumerate(shards, 1):
+            paths.append(fetch(store, work, shard))
+            if i % 10 == 0 and i < len(shards):
+                log(f"  {i}/{len(shards)}")
+        return PretrainStream([s["tokens"] for s in shards], lambda i: paths[i], cfg.seq_len, cfg.micro_batch)
 
     train_stream, val = stream("train"), stream("val")
     n = min(cfg.eval_batches, val.tokens_per_epoch // val.batch)

@@ -60,6 +60,23 @@ def test_a_mirror_lets_another_machine_resume(tmp_path, fake_dataset):  # noqa: 
     assert any(e["step"] == 0 for e in entries(tmp_path / "machine-2"))  # machine 1's history came along
 
 
+class CountingStore(LocalStore):
+    def __init__(self, root):
+        super().__init__(root)
+        self.downloaded = []
+
+    def download(self, path, dest):
+        self.downloaded.append(path)
+        return super().download(path, dest)
+
+
+def test_pretraining_downloads_all_its_data_before_the_first_step(tmp_path, fake_dataset):  # noqa: F811
+    store = CountingStore(fake_dataset.root)  # mid-run downloads would stall the GPU, or fail
+    args = ["pretrain", "--out", str(tmp_path / "pre"), "--epochs", "1", "--no-samples", *SMALL_RUN, "--stop-at-step", "1"]
+    assert main(args, store=store, work=tmp_path / "w", model_config=FishConfig(**TINY)) == 0
+    assert len({f for f in store.downloaded if f.startswith("pretrain/train/")}) == 6  # all six, after one step
+
+
 class DownStore(LocalStore):
     def upload(self, local, path):
         raise OSError("the Hub is down")
