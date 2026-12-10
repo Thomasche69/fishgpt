@@ -337,9 +337,15 @@ read only what was in the repo. Verify passed:
 - chat: 24.7 min
 - verify: 2.9 min
 
-**Not done yet.** `cleanup`, the permanent purge of `tokenized/`, waits for the owner's OK.
-It needs a write token, so the simplest place to run it is a browser notebook, for example
-the first training session.
+**Cleanup (same day, with the owner's OK).** `cleanup` ran verify again, which passed, then
+deleted `tokenized/` and purged its large files. It took 1.8 min.
+- **What's left:** the repo now holds only `pretrain/` (48 files) and `chat/` (8 files),
+  10.18 GB of stored large files in all.
+- **History rewritten:** Hugging Face's permanent delete rewrites history by default. The
+  16 "Add tokenized/…" commits and the delete commit are gone, and 58 commits remain. So
+  the repo's commit hashes changed. Nothing pins them.
+- **A first attempt was lost:** its VM vanished within 5 minutes of starting. Rerunning was
+  safe, because cleanup carries on from wherever it stopped.
 
 **How it was run (Colab CLI).** These lessons apply to any later CLI-driven session.
 - **Token hand-off:** a kernel started from the CLI can't read Colab Secrets. The browser
@@ -356,6 +362,9 @@ the first training session.
 - **Token permissions:** a fine-grained token's entry for one repo overrides its
   account-wide access. An entry with no permissions ticked hides that repo, and Hugging Face
   answers 404.
+- **VMs can vanish:** two CLI VMs disappeared within minutes with no error, both around the
+  time a browser Colab runtime was in use or being deleted. The cause wasn't found. Every
+  step has to be safe to rerun, and long runs need a check that notices a lost VM.
 
 ## For the next design (training)
 
