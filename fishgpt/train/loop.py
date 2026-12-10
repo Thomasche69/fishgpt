@@ -35,7 +35,7 @@ from .plot import plot_run
 class TrainConfig:
     stage: str = "pretrain"          # "pretrain" or "chat"
     seq_len: int = 2048
-    micro_batch: int = 16            # rows per forward/backward pass; lower it if the GPU runs out of memory
+    micro_batch: int = 8             # rows per forward/backward pass: 8 is fastest for fish_s on an L4 (10 GB compiled)
     batch_tokens: int = 2**19        # tokens per optimizer step (about 0.5M)
     epochs: float = 1.0              # passes over the training data
     lr: float = 2e-3                 # shared by Muon and AdamW (Muon's updates are scaled to match AdamW's)
@@ -51,7 +51,7 @@ class TrainConfig:
     max_minutes: float | None = None  # stop (with a checkpoint) after this long; run again to continue
     stop_at_step: int | None = None  # stop (with a checkpoint) at this step; run again to continue
     seed: int = 0
-    compile: bool = False            # torch.compile the loss: faster once compiled, slow to start
+    compile: bool | None = None      # torch.compile the loss; None: only on a GPU (~1.85x faster on an L4, ~2 min to start)
 
     def __post_init__(self) -> None:
         if self.stage not in ("pretrain", "chat"):
@@ -70,6 +70,10 @@ class TrainConfig:
 # Settings that change what the run computes: a resumed run must use the same ones.
 FIXED = ("stage", "seq_len", "micro_batch", "batch_tokens", "epochs", "lr", "weight_decay", "warmup_steps",
          "decay_fraction", "grad_clip", "mtp_weight", "seed")
+
+
+def wants_compile(cfg: TrainConfig, device: torch.device) -> bool:
+    return cfg.compile if cfg.compile is not None else device.type == "cuda"
 
 
 def autocast(device: torch.device):
@@ -178,7 +182,10 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
             f"Muon {sum(p.numel() for p in groups['muon']) / 1e6:.1f}M parameters, AdamW "
             f"{sum(p.numel() for g in ('adamw_decay', 'adamw_no_decay') for p in groups[g]) / 1e6:.1f}M")
 
-    loss_fn = torch.compile(model.loss) if cfg.compile else model.loss
+    loss_fn = model.loss
+    if wants_compile(cfg, device):
+        loss_fn = torch.compile(model.loss)
+        log("compiling the loss: the first step takes a minute or two longer")
     session_start = last_save = window_start = time.monotonic()
     window_tokens, eval_loss = 0, None
     loader_state = stream.state_dict()  # where the next step starts reading

@@ -45,6 +45,7 @@ STAGE_DEFAULTS = {"pretrain": {}, "chat": {"epochs": 2.0, "lr": 3e-4, "warmup_st
 PRETRAIN_PROMPTS = ("The capital of France is", "Photosynthesis is the process by which", "Once upon a time,")
 CHAT_PROMPTS = ("Hi! How are you today?", "What is the capital of France?", "Write a haiku about the sea.")
 SAMPLE_TOKENS = 40
+DEFAULT_NOTES = {"compile": "default: on with a GPU, off otherwise"}
 
 
 # ---- settings ---------------------------------------------------------------------------------
@@ -67,7 +68,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
             continue
         kind = next((a for a in typing.get_args(hints[f.name]) if a is not type(None)), hints[f.name])
         chat = STAGE_DEFAULTS["chat"].get(f.name)
-        help = f"default {f.default}" + (f" ({chat} for chat)" if chat is not None else "")
+        help = DEFAULT_NOTES.get(f.name, f"default {f.default}") + (f" ({chat} for chat)" if chat is not None else "")
         flag = "--" + f.name.replace("_", "-")
         if kind is bool:
             p.add_argument(flag, action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS, help=help)

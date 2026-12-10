@@ -67,6 +67,11 @@ python train.py --help    # every setting has a flag
   data and the random state. A resumed run continues exactly as if it had never stopped.
   Settings that would change the result can't change on resume. With `--mirror`, the newest
   checkpoint is also kept in the dataset repo under `runs/<run>/`, so a new machine can carry on.
+- **Speed and cost** (measured on a Colab L4, 2026-12-10, `fish_s`): 30,600 tokens/s with the
+  loss compiled (on by default with a GPU; 16,500 without), micro-batch 8, 10 GB of the L4's
+  24 GB. Pretraining's 4.44B tokens take about 40 hours (about 110 compute units at 2.73 an
+  hour), the chat stage's 2 epochs about 7.5 hours (about 20 units). No Colab session lasts
+  40 hours, so expect to rerun the training cell a few times; each run carries on from the mirror.
 - **Output** (in `runs/<run>/`): `train.log`, `metrics.jsonl` (loss, learning rate, gradient
   norm, speed, eval loss), `loss.png` (train and val loss, redrawn as it trains) and, at the
   end, `final.pt` with the weights. Each evaluation also prints a few sample continuations.

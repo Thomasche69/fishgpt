@@ -44,7 +44,7 @@ def smooth(values, half_width: int | None = None) -> np.ndarray:
     is narrower (a third of the distance from the start), so the steep drop keeps its shape."""
     y = np.asarray(values, dtype=float)
     n = len(y)
-    h = half_width or max(3, n // 30)
+    h = half_width or max(1, n // 30)
     index = np.arange(n)
     reach = np.minimum(h, np.maximum(1, index // 3))
     count, su, suu, sy, suy = (np.zeros(n) for _ in range(5))  # sums over each window, with u = offset

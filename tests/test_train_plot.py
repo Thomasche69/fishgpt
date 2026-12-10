@@ -64,3 +64,8 @@ def test_smoothing_takes_out_most_of_the_noise():
 def test_smoothing_keeps_the_steep_start_of_a_run():
     curve = 3 + 8 / (1 + np.arange(300) / 3)  # loss falls fastest at the start
     assert np.abs(smooth(list(curve)) - curve).max() < 0.3  # one fixed window would cut the corner by ~1.7
+
+
+def test_a_short_run_is_barely_smoothed():
+    curve = 11 - 0.035 * np.arange(16) ** 2  # 16 logged steps, the loss falling faster and faster
+    assert np.abs(smooth(list(curve)) - curve).max() < 0.05  # 7-point windows would miss by ~0.14
