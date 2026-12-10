@@ -33,6 +33,7 @@ class Store(Protocol):
     def download(self, path: str, dest: Path) -> Path: ...  # returns dest / path
     def delete_folder(self, prefix: str) -> None: ...  # gone from history too
     def check_write(self) -> None: ...  # raises HubError now if uploads would be refused
+    def list_files(self, prefix: str) -> list[str]: ...  # every file under prefix/, sorted
 
 
 class LocalStore:
@@ -64,6 +65,10 @@ class LocalStore:
 
     def check_write(self) -> None:
         pass  # a local folder can always be written
+
+    def list_files(self, prefix: str) -> list[str]:
+        folder = self.root / prefix
+        return sorted(p.relative_to(self.root).as_posix() for p in folder.rglob("*") if p.is_file()) if folder.is_dir() else []
 
 
 def append_run_log(store: Store, work: Path, path: str, entry: dict) -> None:
@@ -172,6 +177,10 @@ class HubStore:
                     raise HubError(message, status) from None
             print(f"  {message}; trying again in {wait} s", flush=True)
             self.sleep(wait)
+
+    def list_files(self, prefix: str) -> list[str]:
+        files = self._call(self.api.list_repo_files, self.repo_id, repo_type="dataset")
+        return sorted(f for f in files if f.startswith(prefix + "/"))
 
     def _explain(self, status: int | None) -> str:
         if status == 401:

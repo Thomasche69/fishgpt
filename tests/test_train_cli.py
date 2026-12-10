@@ -1,0 +1,93 @@
+"""train.py end to end, on the fake dataset the data tests build (real tokenizer, made-up text)."""
+
+import json
+
+import numpy as np
+import torch
+
+from fishgpt.config import FishConfig
+from fishgpt.data.chat import render
+from fishgpt.data.hub import LocalStore
+from test_data import fake_dataset  # noqa: F401  (a pytest fixture)
+from train import main, prompt_ids
+
+TINY = dict(vocab_size=49152, hidden_size=32, num_layers=4, intermediate_size=64, num_attention_heads=2,
+            num_key_value_heads=1, head_dim=16, linear_num_key_heads=2, linear_num_value_heads=2,
+            linear_key_head_dim=16, linear_value_head_dim=16, chunk_size=8)
+SMALL_RUN = ["--seq-len", "32", "--micro-batch", "2", "--batch-tokens", "128", "--warmup-steps", "1",
+             "--eval-every", "5", "--eval-batches", "2", "--log-every", "5", "--device", "cpu"]
+
+
+def entries(out):
+    return [json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()]
+
+
+def test_pretrain_then_chat(tmp_path, fake_dataset, capsys):  # noqa: F811
+    out, work = tmp_path / "pre", tmp_path / "work"
+    args = ["pretrain", "--out", str(out), "--epochs", "1", *SMALL_RUN]
+    assert main([*args, "--stop-at-step", "3"], store=fake_dataset, work=work, model_config=FishConfig(**TINY)) == 0
+    assert "paused at step 3" in capsys.readouterr().out
+    assert main(args, store=fake_dataset, work=work, model_config=FishConfig(**TINY)) == 0
+    printed = capsys.readouterr().out
+    assert "resumed at step 3" in printed and "done:" in printed
+    assert "The capital of France is" in printed  # sample continuations were shown at each evaluation
+    final = torch.load(out / "final.pt", weights_only=True)
+    assert any("eval_loss" in e for e in entries(out))
+
+    chat = tmp_path / "chat"
+    args = ["chat", "--out", str(chat), "--init-from", str(out / "final.pt"), "--epochs", "6", *SMALL_RUN]
+    assert main([*args, "--stop-at-step", "0"], store=fake_dataset, work=work, model_config=FishConfig(**TINY)) == 0
+    at_start = torch.load(chat / "checkpoints" / "ckpt-0000000.pt", weights_only=True)["model"]
+    assert all(torch.equal(at_start[k], v) for k, v in final["model"].items())  # began from the pretrained weights
+    assert main(args, store=fake_dataset, work=work, model_config=FishConfig(**TINY)) == 0
+    assert "What is the capital of France? -> " in capsys.readouterr().out
+    trained = torch.load(chat / "final.pt", weights_only=True)["model"]
+    assert not torch.equal(trained["embed_tokens.weight"], final["model"]["embed_tokens.weight"])
+
+
+def test_a_mirror_lets_another_machine_resume(tmp_path, fake_dataset):  # noqa: F811
+    mirror = LocalStore(tmp_path / "runs-repo")
+    args = ["pretrain", "--epochs", "1", "--no-samples", *SMALL_RUN]
+    first = ["--out", str(tmp_path / "machine-1"), "--stop-at-step", "4"]
+    assert main([*args, *first], store=fake_dataset, work=tmp_path / "w1", model_config=FishConfig(**TINY),
+                mirror=mirror) == 0
+    second = ["--out", str(tmp_path / "machine-2")]
+    assert main([*args, *second], store=fake_dataset, work=tmp_path / "w2", model_config=FishConfig(**TINY),
+                mirror=mirror) == 0
+    log = (tmp_path / "machine-2" / "train.log").read_text()
+    assert "resumed at step 4" in log
+    assert {"runs/pretrain-custom/final.pt", "runs/pretrain-custom/loss.png"} <= set(mirror.list_files("runs/pretrain-custom"))
+    assert any(e["step"] == 0 for e in entries(tmp_path / "machine-2"))  # machine 1's history came along
+
+
+class DownStore(LocalStore):
+    def upload(self, local, path):
+        raise OSError("the Hub is down")
+
+
+def test_a_run_whose_last_upload_fails_does_not_say_done(tmp_path, fake_dataset, capsys):  # noqa: F811
+    args = ["pretrain", "--out", str(tmp_path / "pre"), "--epochs", "1", "--no-samples", *SMALL_RUN]
+    code = main(args, store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**TINY),
+                mirror=DownStore(tmp_path / "hub"))
+    printed = capsys.readouterr().out
+    assert code == 1 and "isn't on the mirror" in printed and "done:" not in printed
+
+
+def test_init_from_a_different_shape_is_refused(tmp_path, fake_dataset, capsys):  # noqa: F811
+    other = tmp_path / "other.pt"
+    torch.save({"model": {}, "model_config": {"hidden_size": 64}, "step": 1}, other)
+    code = main(["chat", "--out", str(tmp_path / "chat"), "--init-from", str(other), *SMALL_RUN],
+                store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**TINY))
+    assert code == 1 and "hidden_size 64 there, 32 here" in capsys.readouterr().out
+
+
+def test_chat_prompts_match_the_training_format():
+    rendered = render([{"role": "user", "content": "Hi there"}, {"role": "assistant", "content": "Hello!"}])
+    reply_starts = int(np.flatnonzero(rendered.mask)[0])
+    assert prompt_ids("chat", "Hi there") == rendered.ids[:reply_starts].tolist()
+
+
+def test_missing_settings_are_explained(monkeypatch, capsys):
+    monkeypatch.delenv("FISHGPT_DATA_REPO", raising=False)
+    assert main(["pretrain"]) == 2
+    assert "FISHGPT_DATA_REPO" in capsys.readouterr().out

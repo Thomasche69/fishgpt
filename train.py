@@ -1,0 +1,270 @@
+"""Train fishgpt: pretraining on ordinary text, then the chat stage. Meant for a Colab GPU.
+
+    !python -u train.py pretrain --model fish_s --mirror
+    !python -u train.py chat --model fish_s --init-from runs/pretrain-fish_s/final.pt --mirror
+
+The data comes from the dataset repo in FISHGPT_DATA_REPO (prepare_data.py made it), read with
+the token in HF_TOKEN; the notebook's setup cell sets both. Every TrainConfig setting has a
+flag (--lr, --micro-batch, --max-minutes, ...): see --help.
+
+Stopping is safe. Run the same command again and it carries on from the newest checkpoint in
+--out. With --mirror, the newest checkpoint is also kept in the dataset repo under
+runs/<run>/, so a run can carry on from a new machine, and --init-from can name a file there.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+import traceback
+import typing
+from dataclasses import asdict, fields
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from fishgpt.config import fish_m, fish_s
+from fishgpt.data.hub import HubError, HubStore, redact
+from fishgpt.data.shards import VerifyError, fetch, load_manifest, read_tokens
+from fishgpt.data.tokenizer import EOS_ID, IM_END_ID, IM_START_ID, decode, encode
+from fishgpt.generate import generate
+from fishgpt.kernels.gated_delta import fla_available
+from fishgpt.model import FishGPT
+from fishgpt.train.checkpoint import Checkpoints, MirrorError
+from fishgpt.train.loader import ChatStream, PretrainStream
+from fishgpt.train.loop import TrainConfig, autocast, train
+from prepare_data import PLACEHOLDER, default_work
+
+PRESETS = {"fish_s": fish_s, "fish_m": fish_m}
+# Where the chat stage starts from differs from pretraining: a trained model, a smaller dataset.
+STAGE_DEFAULTS = {"pretrain": {}, "chat": {"epochs": 2.0, "lr": 3e-4, "warmup_steps": 50, "eval_every": 100}}
+PRETRAIN_PROMPTS = ("The capital of France is", "Photosynthesis is the process by which", "Once upon a time,")
+CHAT_PROMPTS = ("Hi! How are you today?", "What is the capital of France?", "Write a haiku about the sea.")
+SAMPLE_TOKENS = 40
+
+
+# ---- settings ---------------------------------------------------------------------------------
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="train.py", description="Train fishgpt (see the top of train.py).")
+    p.add_argument("stage", choices=("pretrain", "chat"))
+    p.add_argument("--model", choices=sorted(PRESETS), default="fish_s")
+    p.add_argument("--run", help="the run's name (default <stage>-<model>): names --out and the mirror folder")
+    p.add_argument("--out", help="folder for checkpoints, logs and final.pt (default runs/<run>, /content/runs/<run> on Colab)")
+    p.add_argument("--mirror", nargs="?", const="", metavar="REPO",
+                   help="also keep the newest checkpoint on Hugging Face, in runs/<run>/ of REPO (default: the dataset repo)")
+    p.add_argument("--init-from", metavar="FILE", help="start from these weights (a final.pt or checkpoint, here or on the mirror)")
+    p.add_argument("--device", help="cuda, mps or cpu (default: cuda if there is one)")
+    p.add_argument("--no-samples", action="store_true", help="don't write sample text at each evaluation")
+    hints = typing.get_type_hints(TrainConfig)
+    for f in fields(TrainConfig):
+        if f.name == "stage":
+            continue
+        kind = next((a for a in typing.get_args(hints[f.name]) if a is not type(None)), hints[f.name])
+        chat = STAGE_DEFAULTS["chat"].get(f.name)
+        help = f"default {f.default}" + (f" ({chat} for chat)" if chat is not None else "")
+        flag = "--" + f.name.replace("_", "-")
+        if kind is bool:
+            p.add_argument(flag, action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS, help=help)
+        else:
+            p.add_argument(flag, type=kind, default=argparse.SUPPRESS, metavar=kind.__name__.upper(), help=help)
+    return p.parse_args(argv)
+
+
+def train_config(args: argparse.Namespace) -> TrainConfig:
+    given = {f.name: getattr(args, f.name) for f in fields(TrainConfig) if hasattr(args, f.name) and f.name != "stage"}
+    return TrainConfig(stage=args.stage, **{**STAGE_DEFAULTS[args.stage], **given})
+
+
+def default_out(run: str) -> Path:
+    return Path("/content/runs" if Path("/content").is_dir() else "runs") / run
+
+
+class Log:
+    """Print, and keep a copy in a file."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def __call__(self, text: str) -> None:
+        print(text, flush=True)
+        with open(self.path, "a") as f:
+            f.write(text + "\n")
+
+
+# ---- data -------------------------------------------------------------------------------------
+
+
+def pretrain_data(store, work: Path, cfg: TrainConfig, log) -> tuple[PretrainStream, list]:
+    splits = load_manifest(store, work, "pretrain")["splits"]
+
+    def stream(split: str) -> PretrainStream:
+        shards = splits[split]["shards"]
+        return PretrainStream([s["tokens"] for s in shards], lambda i: fetch(store, work, shards[i]),
+                              cfg.seq_len, cfg.micro_batch)
+
+    train_stream, val = stream("train"), stream("val")
+    n = min(cfg.eval_batches, val.tokens_per_epoch // val.batch)
+    evals = [val.next_batch() for _ in range(n)]
+    log(f"pretraining data: {train_stream.tokens_per_epoch / 1e9:.2f}B tokens per epoch in "
+        f"{len(splits['train']['shards'])} shards; evaluating on {n * val.batch:,} held-out tokens")
+    return train_stream, evals
+
+
+def chat_split(store, work: Path, entry: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    paths = {Path(f["file"]).name.split(".", 1)[1]: fetch(store, work, f) for f in entry["files"]}
+    return read_tokens(paths["tokens.bin"]), read_tokens(paths["mask.bin"], np.uint8), np.load(paths["offsets.npy"])
+
+
+def chat_data(store, work: Path, cfg: TrainConfig, log) -> tuple[ChatStream, list]:
+    splits = load_manifest(store, work, "chat")["splits"]
+    train_stream = ChatStream(*chat_split(store, work, splits["train"]), cfg.seq_len, cfg.micro_batch, seed=cfg.seed)
+    # Evaluation: a fixed random set of packed test rows, in batches of up to micro_batch rows.
+    one = ChatStream(*chat_split(store, work, splits["test"]), cfg.seq_len, rows=1, seed=cfg.seed)
+    rows = [one.next_batch() for _ in range(min(len(one.packs), cfg.eval_batches * cfg.micro_batch))]
+    evals = [tuple(torch.cat(part) for part in zip(*rows[i:i + cfg.micro_batch]))
+             for i in range(0, len(rows), cfg.micro_batch)]
+    log(f"chat data: {len(train_stream.packs):,} packed rows of {cfg.seq_len} ({train_stream.tokens_per_epoch / 1e6:.0f}M "
+        f"tokens per epoch); {train_stream.truncated:,} conversations longer than a row keep only their start; "
+        f"evaluating on {len(rows):,} test rows")
+    return train_stream, evals
+
+
+# ---- the model ------------------------------------------------------------------------------
+
+
+def init_from(source: str, mirror, out: Path, model: FishGPT, log) -> None:
+    path = Path(source)
+    if not path.is_file():
+        if mirror is None or not mirror.exists(source):
+            raise FileNotFoundError(f"--init-from {source}: no such file" + (", here or on the mirror" if mirror else ""))
+        path = mirror.download(source, out / "init")
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    mine = asdict(model.config)
+    if saved["model_config"] != mine:
+        differ = ", ".join(f"{k} {saved['model_config'].get(k)} there, {mine.get(k)} here"
+                           for k in sorted(set(mine) | set(saved["model_config"]))
+                           if saved["model_config"].get(k) != mine.get(k))
+        hint = " (MTP layers exist only with --mtp-weight above 0)" if "mtp_num_layers" in differ else ""
+        raise ValueError(f"--init-from {source} holds a different model: {differ}{hint}")
+    model.load_state_dict(saved["model"])
+    loss = saved.get("eval_loss")
+    log(f"initial weights from {source} (step {saved['step']:,}" + (f", eval loss {loss:.4f})" if loss else ")") +
+        "; a checkpoint of this run, if there is one, still comes first")
+
+
+def prompt_ids(stage: str, text: str) -> list[int]:
+    """Text to continue; for chat, a user turn and the start of the reply (as fishgpt.data.chat renders them)."""
+    if stage == "pretrain":
+        return encode([text])[0]
+    user, newline, header = encode([f"user\n{text}", "\n", "assistant\n"])
+    return [IM_START_ID, *user, IM_END_ID, *newline, IM_START_ID, *header]
+
+
+def sampler(stage: str, device: torch.device):
+    """A few greedy continuations, to read alongside the eval loss."""
+
+    def samples(model) -> list[str]:
+        model.eval()
+        texts = []
+        try:
+            for text in PRETRAIN_PROMPTS if stage == "pretrain" else CHAT_PROMPTS:
+                ids = prompt_ids(stage, text)
+                end = EOS_ID if stage == "pretrain" else IM_END_ID
+                with autocast(device):
+                    new = generate(model, torch.tensor([ids], device=device), SAMPLE_TOKENS, eos_token_id=end)[0, len(ids):]
+                new = new.tolist()
+                new = new[:new.index(end)] if end in new else new
+                texts.append(text + decode(new) if stage == "pretrain" else f"{text} -> {decode(new)}")
+        finally:
+            model.train()
+        return texts
+
+    return samples
+
+
+def restore_metrics(mirror, prefix: str, out: Path) -> None:
+    """On a new machine, bring the run's metrics so far, so the log carries on where it was."""
+    metrics = out / "metrics.jsonl"
+    if mirror is not None and not metrics.exists() and mirror.exists(f"{prefix}/metrics.jsonl"):
+        downloaded = mirror.download(f"{prefix}/metrics.jsonl", out / "mirror-metrics")
+        metrics.write_bytes(downloaded.read_bytes())
+
+
+# ---- the command ----------------------------------------------------------------------------
+
+
+def main(argv: list[str], store=None, work: Path | None = None, model_config=None, mirror=None) -> int:
+    args = parse(argv)
+    if store is None:
+        repo = os.environ.get("FISHGPT_DATA_REPO")
+        if not repo:
+            print("Set FISHGPT_DATA_REPO (the setup cell does this)")
+            return 2
+        if PLACEHOLDER in repo:
+            print(f"The setup cell still says {PLACEHOLDER}: put your Hugging Face username there and rerun it")
+            return 2
+    try:
+        cfg = train_config(args)
+    except ValueError as e:
+        print(f"Stopped: {e}")
+        return 2
+    model_name = args.model if model_config is None else "custom"
+    run = args.run or f"{cfg.stage}-{model_name}"
+    prefix = f"runs/{run}"
+    out = Path(args.out) if args.out else default_out(run)
+    out.mkdir(parents=True, exist_ok=True)
+    log = Log(out / "train.log")
+    log(f"\n=== {datetime.now(timezone.utc).isoformat(timespec='seconds')}: train.py {' '.join(argv)}")
+    work = Path(work) if work is not None else default_work()
+    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    start = time.perf_counter()
+    try:
+        if store is None:
+            store = HubStore(repo)
+        if mirror is None and args.mirror is not None:
+            mirror = store if args.mirror == "" else HubStore(args.mirror)
+            mirror.check_write()  # now, not at the first checkpoint
+        if device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
+            log(f"device: {torch.cuda.get_device_name(device)}")
+            if not fla_available():
+                log("fla-core isn't installed: the DeltaNet layers use the slower PyTorch version "
+                    "(pip install fla-core==0.6.0)")
+        else:
+            log(f"device: {device} (float32: no bf16 autocast off CUDA)")
+
+        torch.manual_seed(cfg.seed)
+        if model_config is None:  # the MTP layers only exist when they're trained
+            model_config = PRESETS[args.model](mtp_num_layers=1 if cfg.mtp_weight > 0 else 0)
+        model = FishGPT(model_config)
+        log(f"model: {model_name}, {model.num_params() / 1e6:.1f}M parameters")
+        if args.init_from:
+            init_from(args.init_from, mirror, out, model, log)
+        stream, evals = (pretrain_data if cfg.stage == "pretrain" else chat_data)(store, work, cfg, log)
+        restore_metrics(mirror, prefix, out)
+        checkpoints = Checkpoints(out / "checkpoints", mirror, prefix=prefix, log=log)
+        samples = None if args.no_samples else sampler(cfg.stage, device)
+        result = train(cfg, model, stream, evals, checkpoints, out, device, samples=samples, log=log)
+    except torch.OutOfMemoryError:
+        log(f"\nStopped: the GPU ran out of memory with --micro-batch {cfg.micro_batch}. Try --micro-batch "
+            f"{max(1, cfg.micro_batch // 2)} (gradient accumulation keeps the step the same size); a run that "
+            "has already saved a checkpoint can't change it, so that needs a new --run and --out")
+        return 1
+    except (HubError, VerifyError, MirrorError, FileNotFoundError, ValueError, FloatingPointError) as e:
+        log(f"\nStopped: {e}")
+        return 1
+    except Exception:  # noqa: BLE001 - show the whole traceback, with the token blanked out
+        log("\nStopped by an unexpected error:\n" + redact(traceback.format_exc(), os.environ.get("HF_TOKEN")))
+        return 1
+    log(f"{result['status']} after {(time.perf_counter() - start) / 60:.1f} min in this session")
+    return 130 if result["status"] == "interrupted" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

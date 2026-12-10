@@ -49,6 +49,16 @@ def _manifest(store: Store, work: Path, name: str, step: str) -> dict:
     return m
 
 
+def load_manifest(store: Store, work: Path, name: str) -> dict:
+    """The manifest of "pretrain" or "chat", checked against the tokenizer fishgpt loads."""
+    return _manifest(store, work, name, {"pretrain": "mix", "chat": "chat"}[name])
+
+
+def fetch(store: Store, work: Path, entry: dict) -> Path:
+    """Download one file listed in a manifest ({"file": ..., "sha256": ...}) and check it."""
+    return _checked(store, work, entry["file"], entry["sha256"])
+
+
 def _verify_pretrain(store: Store, work: Path, m: dict, lines: list[str]) -> dict[str, list[Path]]:
     local = {}
     for split in ("train", "val"):

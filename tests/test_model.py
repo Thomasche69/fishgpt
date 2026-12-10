@@ -217,3 +217,38 @@ def test_fish_s_memorizes_one_batch():
             break
     print(f"  started at {history[0]:.2f} (chance: ln(49152) = 10.80), ended at {history[-1]:.3f} after {len(history) - 1} steps on {device}")
     assert history[-1] < 0.1
+
+
+# ---- the chat stage's masked loss ------------------------------------------------------------
+
+
+def _masked_ce(logits, targets, keep):
+    """Mean cross-entropy over the kept positions only, computed the plain way."""
+    return torch.nn.functional.cross_entropy(logits[keep], targets[keep])
+
+
+def test_loss_with_an_all_ones_mask_is_the_plain_loss():
+    model = tiny_model()
+    ids = torch.randint(0, 97, (2, 20))
+    plain, _ = model.loss(ids, mtp_weight=0.3)
+    masked, _ = model.loss(ids, mtp_weight=0.3, loss_mask=torch.ones_like(ids, dtype=torch.bool))
+    torch.testing.assert_close(masked, plain)
+
+
+def test_masked_loss_counts_only_the_marked_tokens():
+    model = tiny_model()
+    ids = torch.randint(0, 97, (2, 20))
+    mask = torch.rand(2, 20) > 0.5
+    _, parts = model.loss(ids, mtp_weight=0.3, loss_mask=mask, chunk_tokens=7)  # chunks that split rows
+    out = model(ids, return_mtp=True)
+    main = _masked_ce(out.logits[:, :-1], ids[:, 1:], mask[:, 1:])
+    mtp = _masked_ce(out.mtp_logits[:, :-1], ids[:, 2:], mask[:, 2:])  # token t+2 is the target
+    torch.testing.assert_close(parts["main"], main)
+    torch.testing.assert_close(parts["mtp"], mtp)
+
+
+def test_a_mask_with_nothing_marked_gives_zero_not_nan():
+    model = tiny_model()
+    ids = torch.randint(0, 97, (1, 12))
+    loss, _ = model.loss(ids, mtp_weight=0.3, loss_mask=torch.zeros_like(ids, dtype=torch.bool))
+    assert loss.item() == 0.0

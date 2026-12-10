@@ -110,8 +110,13 @@ class FishGPT(nn.Module):
             x = layer(x, cos, sin)
         return self.mtp.norm(x)
 
-    def loss(self, input_ids: torch.Tensor, mtp_weight: float = 0.0, chunk_tokens: int = 4096) -> tuple[torch.Tensor, dict]:
+    def loss(self, input_ids: torch.Tensor, mtp_weight: float = 0.0, chunk_tokens: int = 4096,
+             loss_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, dict]:
         """Next-token cross-entropy, plus mtp_weight x the token-after-next loss if asked for.
+
+        `loss_mask` (same shape as input_ids) marks the tokens the model should learn to
+        produce; the chat stage marks only the assistant's replies. Each loss is the mean over
+        the marked tokens it predicts. Without a mask, every token counts.
 
         The output layer's scores (one per vocabulary entry, for every token) are by far the
         biggest tensor in training: batch 8 x 1024 tokens x 49,152 entries is 1.6 GB in fp32,
@@ -119,27 +124,36 @@ class FishGPT(nn.Module):
         `chunk_tokens` tokens at a time, and each chunk's scores are recomputed during the
         backward pass instead of kept. Same result, a fraction of the memory.
         """
+
+        def targets(shift: int) -> torch.Tensor:
+            t = input_ids[:, shift:]
+            return t if loss_mask is None else t.masked_fill(~loss_mask[:, shift:].bool(), IGNORE)
+
         h, positions = self._trunk(input_ids)
         weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
-        main = chunked_cross_entropy(self.norm(h)[:, :-1], weight, input_ids[:, 1:], chunk_tokens)
+        main = chunked_cross_entropy(self.norm(h)[:, :-1], weight, targets(1), chunk_tokens)
         parts = {"main": main.detach()}
         total = main
         if mtp_weight > 0 and self.mtp is not None and input_ids.shape[1] > 2:
             mtp_h = self._mtp_hidden(input_ids, h, positions)[:, :-1]
-            mtp = chunked_cross_entropy(mtp_h, weight, input_ids[:, 2:], chunk_tokens)
+            mtp = chunked_cross_entropy(mtp_h, weight, targets(2), chunk_tokens)
             parts["mtp"] = mtp.detach()
             total = total + mtp_weight * mtp
         return total, parts
 
 
+IGNORE = -100  # a target the loss skips (F.cross_entropy's ignore_index)
+
+
 def _cross_entropy_sum(h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     logits = F.linear(h, weight)
     logits = logits.to(torch.promote_types(logits.dtype, torch.float32))  # at least fp32; fp64 stays fp64
-    return F.cross_entropy(logits, targets, reduction="sum")
+    return F.cross_entropy(logits, targets, reduction="sum", ignore_index=IGNORE)
 
 
 def chunked_cross_entropy(h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, chunk_tokens: int) -> torch.Tensor:
-    """Mean cross-entropy of F.linear(h, weight) against targets, without ever holding all the scores."""
+    """Mean cross-entropy of F.linear(h, weight) against the targets that aren't IGNORE,
+    without ever holding all the scores. 0 when every target is IGNORE."""
     from torch.utils.checkpoint import checkpoint
 
     h = h.reshape(-1, h.shape[-1])
@@ -148,7 +162,7 @@ def chunked_cross_entropy(h: torch.Tensor, weight: torch.Tensor, targets: torch.
     for start in range(0, h.shape[0], chunk_tokens):
         end = start + chunk_tokens
         total = total + checkpoint(_cross_entropy_sum, h[start:end], weight, targets[start:end], use_reentrant=False)
-    return total / h.shape[0]
+    return total / (targets != IGNORE).sum().clamp(min=1)
 
 
 def describe(model: FishGPT) -> str:

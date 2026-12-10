@@ -1,0 +1,299 @@
+"""The training loop: Muon + AdamW, bf16 on CUDA, gradient accumulation, evaluation, checkpoints.
+
+One optimizer step uses `batch_tokens` tokens: `accumulation` micro-batches of
+micro_batch x seq_len, each run forward and backward before the step. A step's loss is the
+mean over every target token in the step, so a micro-batch with more trained-on tokens (in the
+chat stage) counts for more, exactly as if the whole step had been one batch.
+
+The loop can stop at any step and carry on later with the same result: from a time budget
+(max_minutes), a chosen step (stop_at_step), an interrupt, or a machine that disappeared (the
+last checkpoint). Starting `train` again with the same settings resumes from the newest
+checkpoint. Settings that would change the result (FIXED) must match; the rest may change.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import signal
+import subprocess
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Callable
+
+import torch
+
+from .checkpoint import Checkpoints
+from .optim import build_optimizers, build_schedulers, split_parameters
+from .plot import plot_run
+
+
+@dataclass
+class TrainConfig:
+    stage: str = "pretrain"          # "pretrain" or "chat"
+    seq_len: int = 2048
+    micro_batch: int = 16            # rows per forward/backward pass; lower it if the GPU runs out of memory
+    batch_tokens: int = 2**19        # tokens per optimizer step (about 0.5M)
+    epochs: float = 1.0              # passes over the training data
+    lr: float = 2e-3                 # shared by Muon and AdamW (Muon's updates are scaled to match AdamW's)
+    weight_decay: float = 0.1
+    warmup_steps: int = 200
+    decay_fraction: float = 0.2      # the last 20% of steps decay the learning rate to 0
+    grad_clip: float = 1.0
+    mtp_weight: float = 0.0          # > 0 also trains the multi-token-prediction head (costs ~15% more)
+    eval_every: int = 250            # steps
+    eval_batches: int = 32           # micro-batches of held-out data per evaluation
+    log_every: int = 10              # steps
+    save_every_minutes: float = 30.0
+    max_minutes: float | None = None  # stop (with a checkpoint) after this long; run again to continue
+    stop_at_step: int | None = None  # stop (with a checkpoint) at this step; run again to continue
+    seed: int = 0
+    compile: bool = False            # torch.compile the loss: faster once compiled, slow to start
+
+    def __post_init__(self) -> None:
+        if self.stage not in ("pretrain", "chat"):
+            raise ValueError(f"stage must be pretrain or chat, not {self.stage!r}")
+        if self.batch_tokens % (self.micro_batch * self.seq_len):
+            raise ValueError(f"batch_tokens {self.batch_tokens:,} isn't a whole number of micro-batches "
+                             f"of {self.micro_batch} x {self.seq_len} tokens")
+        if self.epochs <= 0 or not 0 < self.decay_fraction <= 1:
+            raise ValueError("epochs must be > 0 and decay_fraction in (0, 1]")
+
+    @property
+    def accumulation(self) -> int:
+        return self.batch_tokens // (self.micro_batch * self.seq_len)
+
+
+# Settings that change what the run computes: a resumed run must use the same ones.
+FIXED = ("stage", "seq_len", "micro_batch", "batch_tokens", "epochs", "lr", "weight_decay", "warmup_steps",
+         "decay_fraction", "grad_clip", "mtp_weight", "seed")
+
+
+def autocast(device: torch.device):
+    return torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
+
+
+def n_targets(ids: torch.Tensor, mask: torch.Tensor | None) -> int:
+    """How many tokens a batch's next-token loss is averaged over."""
+    return ids[:, 1:].numel() if mask is None else int(mask[:, 1:].sum())
+
+
+def accumulate_gradients(model, batches, mtp_weight: float, device: torch.device, loss_fn=None) -> tuple[torch.Tensor, int]:
+    """Forward and backward over the micro-batches of one step, each weighted by its share of
+    the step's target tokens. Returns the step's mean next-token loss and its token count.
+    (The MTP loss uses the same weights: exact without a mask, close with one.)"""
+    loss_fn = loss_fn or model.loss
+    counts = [n_targets(ids, mask) for ids, mask in batches]
+    total = max(sum(counts), 1)
+    main = torch.zeros((), device=device)
+    for (ids, mask), n in zip(batches, counts):
+        ids = ids.to(device, non_blocking=True)
+        mask = None if mask is None else mask.to(device, non_blocking=True)
+        with autocast(device):
+            loss, parts = loss_fn(ids, mtp_weight=mtp_weight, loss_mask=mask)
+        (loss * (n / total)).backward()
+        main = main + parts["main"].float() * (n / total)
+    return main, total
+
+
+@torch.no_grad()
+def evaluate(model, batches, device: torch.device) -> float:
+    """Mean next-token loss over held-out batches (marked tokens only, for chat)."""
+    model.eval()
+    total, count = 0.0, 0
+    for ids, mask in batches:
+        n = n_targets(ids, mask)
+        with autocast(device):
+            _, parts = model.loss(ids.to(device), loss_mask=None if mask is None else mask.to(device))
+        total, count = total + parts["main"].item() * n, count + n
+    model.train()
+    return total / max(count, 1)
+
+
+@contextmanager
+def _whole():
+    """Hold back Ctrl-C until the block is done, so an optimizer step happens entirely or not at all."""
+    if threading.current_thread() is not threading.main_thread():  # only the main thread gets signals
+        yield
+        return
+    held = []
+    previous = signal.signal(signal.SIGINT, lambda *_: held.append(True))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if held:
+        raise KeyboardInterrupt
+
+
+def _git_commit() -> str | None:
+    try:
+        return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True,
+                              cwd=Path(__file__).parent).stdout.strip()
+    except Exception:  # noqa: BLE001 - not a git checkout
+        return None
+
+
+def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Checkpoints, out: Path,
+          device: torch.device, samples: Callable | None = None, log: Callable[[str], None] = print) -> dict:
+    """Train until the end of the schedule, or until told to stop. Returns
+    {"status": "done" | "paused" | "interrupted", "step": ..., "eval_loss": ...}."""
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    metrics, chart = out / "metrics.jsonl", out / "loss.png"
+    total_steps = int(cfg.epochs * stream.tokens_per_epoch) // cfg.batch_tokens
+    if total_steps < 2:
+        raise ValueError(f"{cfg.epochs} epochs of {stream.tokens_per_epoch:,} tokens is under 2 steps of {cfg.batch_tokens:,}")
+    decay_steps = max(1, round(cfg.decay_fraction * total_steps))
+    warmup_steps = min(cfg.warmup_steps, total_steps - decay_steps)
+
+    model.to(device).train()
+    optimizers = build_optimizers(model, cfg.lr, cfg.weight_decay)
+    schedulers = build_schedulers(optimizers, total_steps, warmup_steps, decay_steps)
+    step, tokens, elapsed_before, resumed_at = 0, 0, 0.0, None
+
+    state = checkpoints.load_latest()
+    if state is not None:
+        _check_same(cfg, model, state)
+        model.load_state_dict(state["model"])
+        for opt, s in zip(optimizers, state["optimizers"]):
+            opt.load_state_dict(s)
+        for sched, s in zip(schedulers, state["schedulers"]):
+            sched.load_state_dict(s)
+        stream.load_state_dict(state["loader"])
+        torch.set_rng_state(state["rng"]["torch"])
+        if torch.cuda.is_available() and state["rng"]["cuda"]:
+            torch.cuda.set_rng_state_all(state["rng"]["cuda"])
+        step, tokens, elapsed_before, resumed_at = state["step"], state["tokens"], state["elapsed"], state["step"]
+        log(f"resumed at step {step:,} of {total_steps:,} ({tokens / 1e9:.2f}B tokens so far)")
+        if state.get("git_commit") != _git_commit():
+            log(f"  note: the code has changed since that checkpoint ({state.get('git_commit')} -> {_git_commit()})")
+    else:
+        groups = split_parameters(model)
+        log(f"starting: {total_steps:,} steps of {cfg.batch_tokens:,} tokens ({cfg.accumulation} x "
+            f"{cfg.micro_batch} x {cfg.seq_len}), warmup {warmup_steps}, decay over the last {decay_steps}; "
+            f"Muon {sum(p.numel() for p in groups['muon']) / 1e6:.1f}M parameters, AdamW "
+            f"{sum(p.numel() for g in ('adamw_decay', 'adamw_no_decay') for p in groups[g]) / 1e6:.1f}M")
+
+    loss_fn = torch.compile(model.loss) if cfg.compile else model.loss
+    session_start = last_save = window_start = time.monotonic()
+    window_tokens, eval_loss = 0, None
+    loader_state = stream.state_dict()  # where the next step starts reading
+
+    def elapsed() -> float:
+        return elapsed_before + time.monotonic() - session_start
+
+    drawing, last_drawn = True, -math.inf
+
+    def draw() -> None:
+        """Redraw the loss chart. One that can't be drawn never stops the run."""
+        nonlocal drawing, last_drawn
+        if drawing:
+            try:
+                plot_run(metrics, chart)
+                last_drawn = time.monotonic()
+            except Exception as e:  # noqa: BLE001
+                drawing = False
+                log(f"  couldn't draw {chart.name} ({type(e).__name__}: {e}); training carries on without it")
+
+    def record(entry: dict) -> None:
+        with open(metrics, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+        if "eval_loss" in entry or time.monotonic() - last_drawn >= 60:
+            draw()
+
+    def save(extra: tuple[Path, ...] = ()) -> None:
+        nonlocal last_save
+        snapshot = {
+            "step": step, "tokens": tokens, "elapsed": elapsed(),
+            "model": model.state_dict(),
+            "optimizers": [opt.state_dict() for opt in optimizers],
+            "schedulers": [sched.state_dict() for sched in schedulers],
+            "loader": loader_state,
+            "rng": {"torch": torch.get_rng_state(),
+                    "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []},
+            "train_config": asdict(cfg), "model_config": asdict(model.config), "git_commit": _git_commit(),
+        }
+        draw()  # so the chart that goes with the checkpoint is up to date
+        path = checkpoints.save(snapshot, step, extra_files=[metrics, *([chart] if chart.exists() else []), *extra])
+        last_save = time.monotonic()
+        log(f"  saved {path.name}")
+
+    try:
+        while True:
+            if (step % cfg.eval_every == 0 and step != resumed_at) or step == total_steps:
+                eval_loss = evaluate(model, eval_batches, device)
+                record({"step": step, "tokens": tokens, "eval_loss": eval_loss})
+                log(f"step {step:,}: eval loss {eval_loss:.4f}")
+                if samples is not None:
+                    for text in samples(model):
+                        log(f"    {text!r}")
+            if step >= total_steps:
+                break
+            at_step = cfg.stop_at_step is not None and step >= cfg.stop_at_step
+            if at_step or (cfg.max_minutes is not None and (time.monotonic() - session_start) / 60 >= cfg.max_minutes):
+                save()
+                checkpoints.wait(final=True)
+                how = "without --stop-at-step (or with a later one)" if at_step else "the same command again"
+                log(f"paused at step {step:,} of {total_steps:,}; to continue, run {how}")
+                return {"status": "paused", "step": step, "eval_loss": eval_loss}
+
+            batches = [stream.next_batch() for _ in range(cfg.accumulation)]
+            main, _ = accumulate_gradients(model, batches, cfg.mtp_weight, device, loss_fn)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip))
+            loss = main.item()
+            for name, value in (("loss", loss), ("gradient", grad_norm)):
+                if not math.isfinite(value):
+                    raise FloatingPointError(f"the {name} became {value} at step {step}, before the weights "
+                                             "changed; the last checkpoint is unaffected")
+            with _whole():  # an interrupt here would leave the weights a step ahead of the step count
+                for opt in optimizers:
+                    opt.step()
+                for sched in schedulers:
+                    sched.step()
+                model.zero_grad(set_to_none=True)
+                step, tokens, window_tokens = step + 1, tokens + cfg.batch_tokens, window_tokens + cfg.batch_tokens
+                loader_state = stream.state_dict()
+
+            if step % cfg.log_every == 0 or step == total_steps:
+                now = time.monotonic()
+                per_second = window_tokens / max(now - window_start, 1e-9)
+                left = (total_steps - step) * cfg.batch_tokens / per_second / 3600
+                lr = optimizers[0].param_groups[0]["lr"]
+                record({"step": step, "tokens": tokens, "loss": loss, "lr": lr, "grad_norm": grad_norm,
+                        "tokens_per_s": per_second, "minutes": elapsed() / 60})
+                log(f"step {step:,}/{total_steps:,} | loss {loss:.4f} | lr {lr:.2e} | grad {grad_norm:.2f} | "
+                    f"{per_second:,.0f} tok/s | {tokens / 1e9:.2f}B tokens | {elapsed() / 60:.1f} min, ~{left:.1f} h left")
+                window_start, window_tokens = now, 0
+            if time.monotonic() - last_save >= cfg.save_every_minutes * 60:
+                save()
+    except KeyboardInterrupt:
+        log(f"interrupted: saving a checkpoint at step {step:,}, please wait (stopping again would lose it)")
+        model.zero_grad(set_to_none=True)
+        save()  # step and loader_state describe the start of the step that was cut short
+        checkpoints.wait(final=True)
+        log(f"interrupted at step {step:,}; run the same command again to continue")
+        return {"status": "interrupted", "step": step, "eval_loss": eval_loss}
+
+    final = out / "final.pt"
+    torch.save({"model": model.state_dict(), "model_config": asdict(model.config), "train_config": asdict(cfg),
+                "step": step, "eval_loss": eval_loss}, final)
+    save(extra=(final,))
+    checkpoints.wait(final=True)
+    log(f"done: {step:,} steps, eval loss {eval_loss:.4f}; weights in {final}")
+    return {"status": "done", "step": step, "eval_loss": eval_loss}
+
+
+def _check_same(cfg: TrainConfig, model, state: dict) -> None:
+    saved = state["train_config"]
+    changed = [f"{name} ({saved.get(name)!r} -> {getattr(cfg, name)!r})"
+               for name in FIXED if saved.get(name) != getattr(cfg, name)]
+    if state["model_config"] != asdict(model.config):
+        changed.append("the model's size or shape")
+    if changed:
+        raise ValueError("the checkpoint was made with different settings: " + ", ".join(changed) +
+                         ". Use the original settings, or a new output folder for a new run")
+

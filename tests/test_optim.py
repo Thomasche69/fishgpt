@@ -1,11 +1,11 @@
-"""Checks for the optimizers and the learning-rate schedule (fishgpt/optim.py)."""
+"""Checks for the optimizers and the learning-rate schedule (fishgpt/train/optim.py)."""
 
 import pytest
 import torch
 
 from fishgpt.config import FishConfig
 from fishgpt.model import FishGPT
-from fishgpt.optim import build_optimizers, build_schedulers, split_parameters, wsd
+from fishgpt.train.optim import build_optimizers, build_schedulers, split_parameters, wsd
 
 LR, WD = 0.01, 0.1
 

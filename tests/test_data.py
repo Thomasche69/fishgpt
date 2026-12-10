@@ -647,3 +647,25 @@ def test_cli_hides_the_token_in_unexpected_errors(monkeypatch, tmp_path, capsys)
     assert prepare_data.main(["chat"], store=LocalStore(tmp_path / "repo"), work=tmp_path) == 1
     out = capsys.readouterr().out
     assert "something odd" in out and "hf_SECRET123" not in out
+
+
+# ---- listing and creating repos (used by training checkpoints) -------------------------------
+
+
+def test_local_store_lists_files_under_a_folder(tmp_path):
+    store, f = LocalStore(tmp_path / "repo"), tmp_path / "a.bin"
+    f.write_bytes(b"abc")
+    for path in ("run/step-1/state.pt", "run/metrics.jsonl", "runner/x.pt", "other/y.pt"):
+        store.upload(f, path)
+    assert store.list_files("run") == ["run/metrics.jsonl", "run/step-1/state.pt"]  # not runner/
+    assert store.list_files("missing") == []
+
+
+class ListingApi:
+    def list_repo_files(self, repo_id, repo_type):
+        return ["run/step-1/state.pt", "runner/x.pt", "run/metrics.jsonl", ".gitattributes"]
+
+
+def test_hub_store_lists_files_under_a_folder():
+    store = HubStore("someone/fishgpt-runs", token="hf_SECRET123", api=ListingApi())
+    assert store.list_files("run") == ["run/metrics.jsonl", "run/step-1/state.pt"]
