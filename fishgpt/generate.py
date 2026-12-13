@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import torch
 
 from .cache import FishCache
@@ -26,8 +28,7 @@ def generate(
     Every prompt in a batch must be the same length (there is no padding support yet).
     Returns the prompt followed by the new tokens.
     """
-    if top_p is not None and not 0 < top_p <= 1:
-        raise ValueError(f"top_p must be above 0 and at most 1, got {top_p}")
+    _check_top_p(top_p)
     cache = FishCache(model.config.num_layers)
     logits = model(input_ids, cache=cache).logits[:, -1]
     tokens = [input_ids]
@@ -42,6 +43,39 @@ def generate(
             break
         logits = model(next_token[:, None], cache=cache).logits[:, -1]
     return torch.cat(tokens, dim=1)
+
+
+@torch.no_grad()
+def stream(
+    model: FishGPT,
+    input_ids: torch.Tensor,
+    max_new_tokens: int,
+    temperature: float = 0.0,
+    top_k: int | None = None,
+    top_p: float | None = None,
+    eos_token_id: int | None = None,
+    generator: torch.Generator | None = None,
+) -> Iterator[int]:
+    """Like generate, for one prompt ([1, n]), but hands over each new token as soon as it is
+    picked, so a chat can show the reply as it grows. Stops at eos_token_id (not handed over)
+    or after max_new_tokens."""
+    if input_ids.shape[0] != 1:
+        raise ValueError(f"stream takes one prompt, got a batch of {input_ids.shape[0]}")
+    _check_top_p(top_p)
+    cache = FishCache(model.config.num_layers)
+    logits = model(input_ids, cache=cache).logits[:, -1]
+    for i in range(max_new_tokens):
+        token = _pick(logits.float(), temperature, top_k, top_p, generator)
+        if token.item() == eos_token_id:
+            return
+        yield token.item()
+        if i + 1 < max_new_tokens:
+            logits = model(token[:, None], cache=cache).logits[:, -1]
+
+
+def _check_top_p(top_p):
+    if top_p is not None and not 0 < top_p <= 1:
+        raise ValueError(f"top_p must be above 0 and at most 1, got {top_p}")
 
 
 def _pick(logits, temperature, top_k, top_p, generator):
