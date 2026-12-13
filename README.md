@@ -77,6 +77,34 @@ python train.py --help    # every setting has a flag
   end, `final.pt` with the weights. Each evaluation also prints a few sample continuations.
   To draw the chart again from a run's metrics: `python -m fishgpt.train.plot runs/<run>`.
 
+## Chatting with the model
+
+`chat.py` opens a chat page in your browser for talking to the trained model, on the Mac,
+with no GPU needed:
+
+1. Download `final.pt` from your dataset repo on Hugging Face: *Files and versions → runs →
+   chat-fish_s*, then the download icon on the `final.pt` row (about 350 MB; dragging the name
+   only makes a text clipping). Save it as `runs/chat-fish_s/final.pt` here (git ignores it).
+2. Run `.venv/bin/python chat.py` (or `chat.py path/to/final.pt`). The page opens at
+   http://127.0.0.1:7860, or the next free port. Ctrl-C stops it.
+
+- **Settings** (under the chat): a system prompt (empty by default, as in training);
+  temperature (0.7; 0 always picks the most likely token, like the training samples, and
+  higher is more varied); top-p (0.9: sample only from the most likely tokens that add up to
+  that share); the longest reply (256 tokens).
+- **The window:** the model trained on 2,048-token rows, so the oldest turns are dropped to
+  keep the chat plus the reply inside that. The system prompt always stays.
+- **Local only:** the page listens on 127.0.0.1, never makes a public link, and sends no
+  usage reports.
+- **Speed** (M4 Pro, `fish_s`, 2026-12-13): about 80–95 tokens/s on the Mac's GPU (`mps`,
+  the default) and 57 on the CPU (`--device cpu`), with the same tokens out.
+- **On Colab:** the "Chat with the model" cell at the end of `colab.ipynb` is the same chat as
+  plain text.
+
+The core (loading, prompts in the training format, the window, streaming) is
+`fishgpt/chatbot.py`; the design is in
+`docs/superpowers/specs/2026-12-13-chat-interface-design.md`.
+
 ## On Colab (for real training runs)
 
 Open `colab.ipynb` in Colab, choosing it from the GitHub tab with *Include
