@@ -3,3 +3,4 @@
 -r requirements.txt
 transformers==5.24.1
 pytest
+gradio==6.33.0   # chat.py, the browser chat (Mac only)
