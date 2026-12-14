@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from fishgpt.config import fish_m, fish_s
+from fishgpt.config import fish_m, fish_m_moe, fish_s, fish_s_moe, saved_config
 from fishgpt.data.hub import HubError, HubStore, redact
 from fishgpt.data.shards import VerifyError, fetch, load_manifest, read_tokens
 from fishgpt.data.tokenizer import EOS_ID, IM_END_ID, IM_START_ID, decode, encode
@@ -39,7 +39,7 @@ from fishgpt.train.loader import ChatStream, PretrainStream
 from fishgpt.train.loop import TrainConfig, autocast, train
 from prepare_data import PLACEHOLDER, default_work
 
-PRESETS = {"fish_s": fish_s, "fish_m": fish_m}
+PRESETS = {"fish_s": fish_s, "fish_m": fish_m, "fish_s_moe": fish_s_moe, "fish_m_moe": fish_m_moe}
 # Where the chat stage starts from differs from pretraining: a trained model, a smaller dataset.
 STAGE_DEFAULTS = {"pretrain": {}, "chat": {"epochs": 2.0, "lr": 3e-4, "warmup_steps": 50, "eval_every": 100}}
 PRETRAIN_PROMPTS = ("The capital of France is", "Photosynthesis is the process by which", "Once upon a time,")
@@ -155,10 +155,10 @@ def init_from(source: str, mirror, out: Path, model: FishGPT, log) -> None:
         path = mirror.download(source, out / "init")
     saved = torch.load(path, map_location="cpu", weights_only=True)
     mine = asdict(model.config)
-    if saved["model_config"] != mine:
-        differ = ", ".join(f"{k} {saved['model_config'].get(k)} there, {mine.get(k)} here"
-                           for k in sorted(set(mine) | set(saved["model_config"]))
-                           if saved["model_config"].get(k) != mine.get(k))
+    theirs = saved_config(saved["model_config"])
+    if theirs != mine:
+        differ = ", ".join(f"{k} {theirs.get(k)} there, {mine.get(k)} here"
+                           for k in sorted(mine) if theirs.get(k) != mine.get(k))
         hint = " (MTP layers exist only with --mtp-weight above 0)" if "mtp_num_layers" in differ else ""
         raise ValueError(f"--init-from {source} holds a different model: {differ}{hint}")
     model.load_state_dict(saved["model"])

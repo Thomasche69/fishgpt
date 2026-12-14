@@ -2,7 +2,7 @@
 
 import json
 import signal
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import numpy as np
 import pytest
@@ -12,7 +12,7 @@ from fishgpt.config import FishConfig
 from fishgpt.model import FishGPT
 from fishgpt.train.checkpoint import Checkpoints
 from fishgpt.train.loader import ChatStream, PretrainStream
-from fishgpt.train.loop import TrainConfig, accumulate_gradients, train, wants_compile
+from fishgpt.train.loop import TrainConfig, _check_same, accumulate_gradients, train, wants_compile
 
 VOCAB = 97
 SEQ = 16
@@ -201,3 +201,14 @@ def test_compiling_is_on_by_default_only_with_a_gpu():
     assert not wants_compile(TrainConfig(), torch.device("cpu"))
     assert not wants_compile(TrainConfig(compile=False), torch.device("cuda"))
     assert wants_compile(TrainConfig(compile=True), torch.device("cpu"))
+
+
+def test_resume_accepts_a_checkpoint_saved_before_the_moe_settings():
+    cfg, model = config(), tiny_model()
+    old = {k: v for k, v in asdict(model.config).items()
+           if k not in ("num_experts", "num_experts_per_tok", "moe_intermediate_size",
+                        "shared_expert_intermediate_size", "router_aux_loss_coef")}
+    state = {"train_config": asdict(cfg), "model_config": old}
+    _check_same(cfg, model, state)
+    with pytest.raises(ValueError, match="size or shape"):
+        _check_same(cfg, model, {**state, "model_config": {**old, "hidden_size": 128}})

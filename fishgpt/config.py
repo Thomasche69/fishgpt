@@ -5,7 +5,7 @@ only to check our code against Qwen's real weights); `fish_s()` and `fish_m()` a
 design shrunk for training on one GPU.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 
 @dataclass
@@ -44,6 +44,13 @@ class FishConfig:
     mtp_concat_order: str = "embed_first"
     mtp_hidden: str = "post_norm"
 
+    # Mixture of experts: 0 experts means the dense feed-forward.
+    num_experts: int = 0
+    num_experts_per_tok: int = 4
+    moe_intermediate_size: int = 0  # each expert's width
+    shared_expert_intermediate_size: int = 0  # the always-on shared expert's width
+    router_aux_loss_coef: float = 0.01  # weight of the load-balancing loss
+
     # Filled in by __post_init__
     layer_types: list[str] = field(default_factory=list)
     rotary_dim: int = 0
@@ -76,6 +83,15 @@ class FishConfig:
             problems.append(f"unknown mtp_concat_order {self.mtp_concat_order!r}")
         if self.mtp_hidden not in ("pre_norm", "post_norm"):
             problems.append(f"unknown mtp_hidden {self.mtp_hidden!r}")
+        if self.num_experts < 0:
+            problems.append(f"num_experts ({self.num_experts}) can't be negative")
+        elif self.num_experts > 0:
+            if not 1 <= self.num_experts_per_tok <= self.num_experts:
+                problems.append(f"num_experts_per_tok ({self.num_experts_per_tok}) must be between 1 and "
+                                f"num_experts ({self.num_experts})")
+            if self.moe_intermediate_size <= 0 or self.shared_expert_intermediate_size <= 0:
+                problems.append("moe_intermediate_size and shared_expert_intermediate_size must be above 0 "
+                                "when num_experts is")
         if problems:
             raise ValueError("Bad FishConfig:\n  " + "\n  ".join(problems))
 
@@ -119,10 +135,39 @@ def fish_m(**overrides) -> FishConfig:
     return scaled(768, 16, **overrides)
 
 
+def moe_width(intermediate_size: int) -> int:
+    """An expert's width: the dense feed-forward width over 5, rounded to a multiple of 32."""
+    return round(intermediate_size / 5 / 32) * 32
+
+
+def _moe(dense: FishConfig, overrides: dict) -> FishConfig:
+    width = moe_width(dense.intermediate_size)
+    settings = dict(num_experts=64, num_experts_per_tok=4, moe_intermediate_size=width,
+                    shared_expert_intermediate_size=width, router_aux_loss_coef=0.01)
+    settings.update(overrides)
+    return replace(dense, **settings)
+
+
+def fish_s_moe(**overrides) -> FishConfig:
+    """fish_s with a 64-expert feed-forward in place of the dense one."""
+    return _moe(fish_s(), overrides)
+
+
+def fish_m_moe(**overrides) -> FishConfig:
+    """fish_m with a 64-expert feed-forward in place of the dense one."""
+    return _moe(fish_m(), overrides)
+
+
+def saved_config(d: dict) -> dict:
+    """A saved config's full settings; fields it predates (the MoE ones) take their defaults."""
+    return asdict(FishConfig(**d))
+
+
 def _nearest_divisor(n: int, target: float) -> int:
     """The divisor of n closest to target; ties go to the larger one."""
     divisors = [d for d in range(1, n + 1) if n % d == 0]
     return min(divisors, key=lambda d: (abs(d - target), -d))
 
 
-PRESETS = {"qwen35_08b": qwen35_08b, "fish_s": fish_s, "fish_m": fish_m}
+PRESETS = {"qwen35_08b": qwen35_08b, "fish_s": fish_s, "fish_m": fish_m,
+           "fish_s_moe": fish_s_moe, "fish_m_moe": fish_m_moe}

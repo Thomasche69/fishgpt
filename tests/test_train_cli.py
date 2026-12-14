@@ -1,6 +1,7 @@
 """train.py end to end, on the fake dataset the data tests build (real tokenizer, made-up text)."""
 
 import json
+from dataclasses import asdict
 
 import numpy as np
 import torch
@@ -108,3 +109,17 @@ def test_missing_settings_are_explained(monkeypatch, capsys):
     monkeypatch.delenv("FISHGPT_DATA_REPO", raising=False)
     assert main(["pretrain"]) == 2
     assert "FISHGPT_DATA_REPO" in capsys.readouterr().out
+
+
+def test_init_from_accepts_a_file_saved_before_the_moe_settings(tmp_path, fake_dataset, capsys):  # noqa: F811
+    from fishgpt.model import FishGPT
+    config = FishConfig(**TINY)
+    old = {k: v for k, v in asdict(config).items()
+           if k not in ("num_experts", "num_experts_per_tok", "moe_intermediate_size",
+                        "shared_expert_intermediate_size", "router_aux_loss_coef")}
+    path = tmp_path / "final.pt"
+    torch.save({"model": FishGPT(config).state_dict(), "model_config": old, "step": 1}, path)
+    main(["chat", "--out", str(tmp_path / "chat"), "--init-from", str(path), *SMALL_RUN],
+         store=fake_dataset, work=tmp_path / "w", model_config=config)
+    printed = capsys.readouterr().out
+    assert "initial weights from" in printed and "holds a different model" not in printed

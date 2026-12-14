@@ -26,6 +26,7 @@ from typing import Callable
 
 import torch
 
+from ..config import saved_config
 from .checkpoint import Checkpoints
 from .optim import build_optimizers, build_schedulers, split_parameters
 from .plot import plot_run
@@ -298,7 +299,7 @@ def _check_same(cfg: TrainConfig, model, state: dict) -> None:
     saved = state["train_config"]
     changed = [f"{name} ({saved.get(name)!r} -> {getattr(cfg, name)!r})"
                for name in FIXED if saved.get(name) != getattr(cfg, name)]
-    if state["model_config"] != asdict(model.config):
+    if saved_config(state["model_config"]) != asdict(model.config):
         changed.append("the model's size or shape")
     if changed:
         raise ValueError("the checkpoint was made with different settings: " + ", ".join(changed) +
