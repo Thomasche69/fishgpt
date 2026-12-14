@@ -104,15 +104,18 @@ in one batch.
 units, about 1.5 hours):
 
 1. `python gpu_check.py 8` checks that the grouped expert kernels match the loop in bf16, that
-   they compile as one graph, and that an expert that gets no tokens gets no gradient.
-2. Four 6-minute speed tests (`fish_s`, `fish_s_moe`, `fish_m`, `fish_m_moe`, micro-batch 16)
-   measure tokens per second and memory. They run once; the numbers are saved.
+   they compile as one graph, and that an expert that gets no tokens gets no gradient; then a
+   small MoE model trains one compiled step with all three optimizers and decodes a few tokens.
+2. Four 6-minute speed tests (`fish_m_moe` first, then `fish_s_moe`, `fish_m`, `fish_s`;
+   micro-batch 16) measure tokens per second and memory. They run once; the numbers are saved,
+   with the GPU and commit they came from.
 3. You type the GPU's units per hour (Colab's Resources panel). `pilot_report.py lengths`
    makes the dense pilot 0.5B tokens, or shorter if both runs together would cost more than 25
    units; under 0.3B tokens it stops and shows the numbers for you to decide.
 4. The dense pilot trains `fish_s` for that many tokens (`--tokens`), then the MoE pilot
    trains `fish_s_moe` for the same GPU time, on the same data order and schedule shape.
-5. `pilot_report.py verdict` prints the numbers and draws both validation curves.
+5. `pilot_report.py verdict` prints the numbers and draws both validation curves. It refuses
+   to judge until both runs have reached their planned lengths.
 
 The MoE passes only if all three hold: (1) its final validation loss is at least 0.03 below
 the dense pilot's; (2) `fish_m_moe` runs at least 70% as fast as `fish_m`; (3) every expert

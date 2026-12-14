@@ -223,6 +223,11 @@ def main(argv: list[str], store=None, work: Path | None = None, model_config=Non
     except ValueError as e:
         print(f"Stopped: {e}")
         return 2
+    experts = (model_config if model_config is not None else PRESETS[args.model]()).num_experts
+    if experts and cfg.mtp_weight > 0:  # MoE in the MTP head is out of scope: nothing would balance its experts
+        print(f"Stopped: --mtp-weight {cfg.mtp_weight:g} would add an MTP layer of {experts} experts, and MTP "
+              "stays off for MoE models; leave --mtp-weight at 0 (its default)")
+        return 2
     model_name = args.model if model_config is None else "custom"
     run = args.run or f"{cfg.stage}-{model_name}"
     prefix = f"runs/{run}"

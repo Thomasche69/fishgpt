@@ -2,7 +2,8 @@
 
 The pilot trains a dense and an MoE model for equal GPU time, then asks three questions before
 a big MoE run is paid for: does the MoE reach a lower loss, is the bigger MoE fast enough, and
-do all its experts get used. Every number comes from the runs' metrics.jsonl files.
+do all its experts get used. Every number comes from the runs' metrics.jsonl files (and a speed
+test's micro-batch from its train.log).
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import statistics
 from pathlib import Path
 
@@ -24,6 +26,7 @@ TARGET_TOKENS = 500_000_000  # the dense pilot's length when the budget allows
 FLOOR_TOKENS = 300_000_000  # a shorter pilot says too little: stop instead
 MAIN_RUN_UNITS = 550  # what the big MoE run would spend
 MODELS = ("fish_s", "fish_s_moe", "fish_m", "fish_m_moe")
+RUNS = {"dense": "pilot-dense", "MoE": "pilot-moe"}  # each pilot run's folder, here and on the mirror
 WARMUP_ENTRIES = 3  # the first speed readings include startup and compilation
 MIN_ENTRIES = 3
 
@@ -73,11 +76,24 @@ def read_speed(run_dir: Path) -> dict:
         raise PilotError(f"{run_dir}: no metrics.jsonl (is the speed test run?)")
     steady = [e for e in _parse(path) if "loss" in e][WARMUP_ENTRIES:]
     if len(steady) < MIN_ENTRIES:
-        raise PilotError(f"{run_dir}: only {len(steady)} readings after the first {WARMUP_ENTRIES}; "
-                         f"need {MIN_ENTRIES} (run the speed test for longer)")
+        # Running out of memory or crashing also leaves too few lines, so don't guess the cause.
+        raise PilotError(f"{run_dir}: the run logged too few steady lines ({len(steady)} after the first "
+                         f"{WARMUP_ENTRIES}; need {MIN_ENTRIES}). Look at the end of its train.log for why it stopped")
     memory = [e["memory_gb"] for e in steady if e.get("memory_gb") is not None]
     return {"tokens_per_s": statistics.median(e["tokens_per_s"] for e in steady),
             "memory_gb": max(memory) if memory else None}
+
+
+# The loop's first log line: "starting: N steps of T tokens (accumulation x micro-batch x seq_len), ..."
+_STARTING = re.compile(r"^starting: .*?\((\d+) x (\d+) x (\d+)\)", re.MULTILINE)
+
+
+def read_micro_batch(run_dir: Path) -> int | None:
+    """The micro-batch a run trained with, from the newest "starting:" line of its train.log;
+    None if there is no log or it doesn't say."""
+    log = Path(run_dir) / "train.log"
+    starts = _STARTING.findall(log.read_text()) if log.is_file() else []
+    return int(starts[-1][1]) if starts else None
 
 
 # ---- lengths ---------------------------------------------------------------------------------
@@ -102,17 +118,35 @@ def pilot_lengths(speeds: dict, units_per_hour: float, batch_tokens: int = 2**19
 # ---- the verdict -----------------------------------------------------------------------------
 
 
-def _final_eval(entries: list[dict], name: str) -> float:
+def final_eval(entries: list[dict], name: str, planned_tokens: int | None = None) -> dict:
+    """A pilot run's last eval entry. Given its planned length, the run must have reached it:
+    a training cell that stops early (out of memory, a loss spike, the mirror) doesn't stop the
+    notebook, and a half-finished run, here or fetched from the mirror, would decide the verdict."""
     evals = [e for e in entries if "eval_loss" in e]
     if not evals:
-        raise PilotError(f"the {name} pilot run has no eval entries yet")
-    return max(evals, key=lambda e: e["step"])["eval_loss"]
+        raise PilotError(f"the {name} pilot run ({RUNS[name]}) has no eval entries yet")
+    last = max(evals, key=lambda e: e["step"])
+    tokens = last.get("tokens")
+    if planned_tokens is not None and tokens != planned_tokens:
+        where = (f"the {name} pilot run ({RUNS[name]}) ends with an eval at step {last['step']:,}, "
+                 + (f"{tokens:,} tokens" if tokens is not None else "unknown tokens")
+                 + f", but lengths.json plans {planned_tokens:,} tokens")
+        if tokens is not None and tokens > planned_tokens:
+            raise PilotError(f"{where}: the run and lengths.json come from different attempts")
+        raise PilotError(f"{where}: it hasn't finished. Run its training cell again (it carries on from its "
+                         "checkpoint), then the verdict")
+    return last
 
 
-def verdict(dense: list[dict], moe: list[dict], speeds: dict, units_per_hour: float | None) -> dict:
-    """The three pass criteria on the pilot's metrics, and what the main run would get."""
+def verdict(dense: list[dict], moe: list[dict], speeds: dict, units_per_hour: float | None,
+            lengths: dict | None = None) -> dict:
+    """The three pass criteria on the pilot's metrics, and what the main run would get. Given
+    lengths.json's contents, each run must have finished its planned length first (see final_eval).
+    "final" holds each run's last eval entry."""
     dense, moe = dedupe(dense), dedupe(moe)
-    gap = _final_eval(dense, "dense") - _final_eval(moe, "MoE")
+    final = {"dense": final_eval(dense, "dense", lengths["dense_tokens"] if lengths else None),
+             "MoE": final_eval(moe, "MoE", lengths["moe_tokens"] if lengths else None)}
+    gap = final["dense"]["eval_loss"] - final["MoE"]["eval_loss"]
     ratio = speeds["fish_m_moe"]["tokens_per_s"] / speeds["fish_m"]["tokens_per_s"]
     shares = [e["expert_min_share"] for e in moe if "loss" in e and "expert_min_share" in e]
     if not shares:
@@ -130,7 +164,8 @@ def verdict(dense: list[dict], moe: list[dict], speeds: dict, units_per_hour: fl
         seconds = MAIN_RUN_UNITS / units_per_hour * 3600
         projection = {"fish_m_moe_tokens": int(seconds * speeds["fish_m_moe"]["tokens_per_s"]),
                       "fish_m_tokens": int(seconds * speeds["fish_m"]["tokens_per_s"])}
-    return {"criteria": criteria, "passed": all(c["passed"] for c in criteria), "projection": projection}
+    return {"criteria": criteria, "passed": all(c["passed"] for c in criteria), "projection": projection,
+            "final": final}
 
 
 # ---- the chart -------------------------------------------------------------------------------

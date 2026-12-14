@@ -174,3 +174,37 @@ def test_an_moe_run_resumes_exactly(tmp_path, fake_dataset):  # noqa: F811
     assert moe_run(tmp_path, fake_dataset, tmp_path / "b") == 0
     a, b = (torch.load(d / "final.pt")["model"] for d in (tmp_path / "a", tmp_path / "b"))
     assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+
+
+def test_a_tokens_run_ends_with_an_eval_at_exactly_those_tokens(tmp_path, fake_dataset):  # noqa: F811
+    """The pilot's verdict compares each run's last eval entry with the --tokens it was given."""
+    out = tmp_path / "pre"
+    args = ["pretrain", "--out", str(out), "--tokens", "640", "--no-samples", *SMALL_RUN, "--eval-every", "100"]
+    assert main([*args, "--stop-at-step", "3"], store=fake_dataset, work=tmp_path / "w",
+                model_config=FishConfig(**TINY)) == 0
+    assert main(args, store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**TINY)) == 0
+    last = [e for e in entries(out) if "eval_loss" in e][-1]
+    assert (last["step"], last["tokens"]) == (5, 640)
+
+
+def test_an_moe_model_refuses_mtp(tmp_path, fake_dataset, capsys, monkeypatch):  # noqa: F811
+    """MTP stays off for MoE (a non-goal of the MoE design): --mtp-weight would quietly build a
+    64-expert MTP layer that no balancing loss covers. Refused before anything is built or written."""
+    import train
+
+    def built(*args, **kwargs):
+        raise AssertionError("the model was built")
+
+    monkeypatch.setattr(train, "FishGPT", built)
+    for model, config in ((["--model", "fish_s_moe"], None), ([], FishConfig(**MOE))):
+        out = tmp_path / "run"
+        args = ["pretrain", "--out", str(out), "--tokens", "640", "--mtp-weight", "0.3", "--no-samples", *SMALL_RUN, *model]
+        assert main(args, store=fake_dataset, work=tmp_path / "w", model_config=config) == 2
+        printed = capsys.readouterr().out
+        assert printed.startswith("Stopped:") and "--mtp-weight" in printed
+        assert not out.exists()
+
+    monkeypatch.undo()  # a dense model still trains its MTP head
+    args = ["pretrain", "--out", str(tmp_path / "dense"), "--tokens", "640", "--mtp-weight", "0.3", "--no-samples",
+            *SMALL_RUN, "--stop-at-step", "1"]
+    assert main(args, store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**TINY)) == 0

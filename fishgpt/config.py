@@ -1,8 +1,9 @@
-"""Model settings for fishgpt, plus the three size presets.
+"""Model settings for fishgpt, plus the presets in PRESETS.
 
 The design copies the Qwen3.5-0.8B language model. `qwen35_08b()` is that exact shape (used
 only to check our code against Qwen's real weights); `fish_s()` and `fish_m()` are the same
-design shrunk for training on one GPU.
+design shrunk for training on one GPU; `fish_s_moe()` and `fish_m_moe()` are those two with a
+64-expert mixture of experts in place of each dense feed-forward block.
 """
 
 from dataclasses import asdict, dataclass, field, replace

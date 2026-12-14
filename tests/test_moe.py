@@ -371,6 +371,53 @@ def test_check_8_logic_passes_on_cpu(capsys):
     assert compare_moe("cpu", torch.float32, mm=reference_grouped_mm, tokens=256)
     table = capsys.readouterr().out
     assert "compiled" in table and "empty expert" in table
+    assert "model: compiled train step" in table and "3 optimizers" in table and "model: decoding" in table
+    assert "<--" not in table
+
+
+def test_check_8_fails_when_the_model_row_fails(monkeypatch, capsys):
+    """The model row counts toward PASS: here no optimizer steps, so no weight moves."""
+    import gpu_check
+
+    monkeypatch.setattr(gpu_check, "build_optimizers", lambda model, *args, **kwargs: [])
+    assert not gpu_check.compare_moe("cpu", torch.float32, mm=reference_grouped_mm, tokens=256)
+    row = next(line for line in capsys.readouterr().out.splitlines() if "model: compiled train step" in line)
+    assert "<--" in row
+
+
+def test_check_8_fails_when_compiling_fails(monkeypatch, capsys):
+    import gpu_check
+
+    def no_compiler(*args, **kwargs):
+        raise RuntimeError("no compiler here")
+
+    monkeypatch.setattr(torch, "compile", no_compiler)
+    assert not gpu_check.compare_moe("cpu", torch.float32, mm=reference_grouped_mm, tokens=256)
+    assert capsys.readouterr().out.count("no compiler here") == 2  # the experts row and the model row
+
+
+def test_check_8_gives_both_paths_the_same_rounded_gradient(monkeypatch):
+    """As in check 7: the float32 reference gets the incoming gradient rounded to the low precision
+    too, so input rounding isn't counted as kernel error."""
+    import gpu_check
+
+    seen = {}
+
+    def watch(name, fn):
+        def keep(grad):  # returns None, so the gradient flows on unchanged
+            seen.setdefault(name, grad.detach().float().clone())
+
+        def watched(*args, **kwargs):
+            out = fn(*args, **kwargs)
+            if out.requires_grad:
+                out.register_hook(keep)
+            return out
+        return watched
+
+    monkeypatch.setattr(gpu_check, "experts_loop", watch("loop", experts_loop))
+    monkeypatch.setattr(gpu_check, "experts_grouped", watch("grouped", experts_grouped))
+    gpu_check.compare_moe("cpu", torch.bfloat16, mm=reference_grouped_mm, tokens=64)
+    assert torch.equal(seen["loop"], seen["grouped"])
 
 
 def test_check_8_fails_when_the_grouped_path_is_wrong():

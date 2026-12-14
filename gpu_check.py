@@ -14,20 +14,26 @@ A100 only the speed test is still needed, and only when the owner approves the s
 
 Check 8 (needs no fla-core): for a fish_s_moe-sized block of routed experts, the grouped path
 (torch's grouped_mm, bf16) gives the same output and gradients as the loop in float32; it also
-compiles as one graph, and an expert that gets no tokens gets exactly zero gradient.
+compiles as one graph, and an expert that gets no tokens gets exactly zero gradient. Then a small
+MoE model does what training does: float32 weights under bf16 autocast, the loss compiled as one
+graph, backward, one step of all three optimizers; and it decodes a few tokens, as the samples do.
 
 It says what it's doing before each step, so if the runtime dies the last line shows where.
 """
 
+import math
 import sys
 import time
 
 import torch
 
-from fishgpt.config import fish_s
+from fishgpt.config import FishConfig, fish_s
+from fishgpt.generate import generate
 from fishgpt.kernels.gated_delta import chunk_gated_delta_rule, fla_available, fla_gated_delta_rule
 from fishgpt.model import FishGPT
-from fishgpt.moe import experts_grouped, experts_loop, route
+from fishgpt.moe import SparseMoeBlock, experts_grouped, experts_loop, route
+from fishgpt.train.loop import autocast
+from fishgpt.train.optim import build_optimizers
 
 # (batch, time, key heads, value heads). The 2nd has more value heads than key heads.
 COMPARISONS = [(2, 512, 4, 4), (2, 300, 4, 8), (1, 2048, 8, 8)]
@@ -155,7 +161,9 @@ def compare_moe(device: str, dtype: torch.dtype, mm=None, tokens: int = 4096) ->
        gate_up_proj and down_proj. Pass: relative RMS error under 2e-2 for each.
     2. The grouped path under torch.compile(fullgraph=True) compiles as one graph and matches eager.
     3. An expert that gets no tokens gets exactly zero gradient in both weights.
-    `mm=None` means F.grouped_mm; the CPU test passes a stand-in.
+    4. A small MoE model trains one compiled step and decodes (check_moe_model).
+    `mm=None` means F.grouped_mm; the CPU test passes a stand-in (rows 1-3 only: the model row
+    runs the model's own code).
     """
     d, num_experts, k, f = 512, 64, 4, 352
     low = str(dtype).replace("torch.", "")
@@ -172,8 +180,9 @@ def compare_moe(device: str, dtype: torch.dtype, mm=None, tokens: int = 4096) ->
     x32, grad_out = rand(tokens, d), rand(tokens, d)
     gate_up32 = rand(num_experts, 2 * f, d) / d**0.5
     down32 = rand(num_experts, d, f) / f**0.5
-    # Round to the low precision once, so both paths start from identical numbers.
-    x32, gate_up32, down32 = (t.to(dtype).float() for t in (x32, gate_up32, down32))
+    # Round to the low precision once, so both paths start from identical numbers (the incoming
+    # gradient too, as in check 7: input rounding isn't kernel error).
+    x32, grad_out, gate_up32, down32 = (t.to(dtype).float() for t in (x32, grad_out, gate_up32, down32))
 
     def run(fn, routed, leaf_dtype, **kw):
         """Output and gradients of one implementation, for the given routing (weights, indices)."""
@@ -214,8 +223,75 @@ def compare_moe(device: str, dtype: torch.dtype, mm=None, tokens: int = 4096) ->
     good = biggest == 0
     ok &= good
     print(f"  {'empty expert: gradient':<28} {biggest:>14.1e}" + ("" if good else "   <-- not zero"))
-    print(f"  (pass: typical error under {limit:.0e}; compiled output matches; the empty expert's gradient is exactly 0)")
+    ok &= check_moe_model(device)
+    print(f"  (pass: typical error under {limit:.0e}; compiled output matches; the empty expert's gradient is "
+          "exactly 0; the model's compiled step is finite and moves every weight, and it decodes)")
     return bool(ok)
+
+
+def moe_model_config() -> FishConfig:
+    """A small MoE model with fish_s_moe's 64 experts and 4 per token: one DeltaNet layer and one
+    attention layer. Its DeltaNet uses the chunked PyTorch kernel, so fla-core (check 7's subject)
+    can't decide this MoE check."""
+    return FishConfig(vocab_size=1024, hidden_size=128, num_layers=2, full_attention_interval=2, intermediate_size=448,
+                      num_attention_heads=2, num_key_value_heads=1, head_dim=64, linear_num_key_heads=2,
+                      linear_num_value_heads=2, linear_key_head_dim=64, linear_value_head_dim=64,
+                      delta_backend="chunked", mtp_num_layers=0, num_experts=64, num_experts_per_tok=4,
+                      moe_intermediate_size=64, shared_expert_intermediate_size=64)
+
+
+def check_moe_model(device: str) -> bool:
+    """Check 8's model row: what an MoE training step and the samples at step 0 run.
+
+    float32 weights under the loop's autocast (bf16 on a GPU); torch.compile(model.loss,
+    fullgraph=True), backward, one step of every optimizer build_optimizers makes (Muon, AdamW and
+    BatchedMuon); then 4 greedy tokens, each one token sent to 4 experts, so 60 of the 64 groups are
+    empty. On a GPU the blocks choose for themselves ("auto": the grouped path from compute
+    capability 8.0) and inductor compiles. On the CPU (the test) they are told to take the grouped
+    path, which torch's CPU grouped_mm runs, and the eager backend stands in for inductor.
+    Pass: a finite loss, 3 optimizers, every weight finite and moved, and 4 new tokens.
+    """
+    dev = torch.device(device)
+    torch.manual_seed(0)
+    model = FishGPT(moe_model_config()).to(dev).train()
+    if dev.type != "cuda":
+        for block in model.modules():
+            if isinstance(block, SparseMoeBlock):
+                block.implementation = "grouped"
+    ids = torch.randint(0, model.config.vocab_size, (2, 128), device=dev)
+    print("  ... a small MoE model: compiled loss, backward, one step of each optimizer, then decoding", flush=True)
+    label = "model: compiled train step"
+    try:
+        loss_fn = torch.compile(model.loss, fullgraph=True, backend="inductor" if dev.type == "cuda" else "eager")
+        with autocast(dev):
+            loss, _ = loss_fn(ids)
+        loss.backward()
+        weights = list(model.parameters())
+        before = [w.detach().clone() for w in weights]
+        optimizers = build_optimizers(model, lr=2e-3, weight_decay=0.1)
+        for opt in optimizers:
+            opt.step()
+        moved = sum(not torch.equal(a, w) for a, w in zip(before, weights))
+        finite = math.isfinite(loss.item()) and all(bool(torch.isfinite(w).all()) for w in weights)
+        trained = finite and len(optimizers) == 3 and moved == len(weights)
+        print(f"  {label:<28} {f'loss {loss.item():.2f}':>14}   {len(optimizers)} optimizers, "
+              f"{moved}/{len(weights)} weights moved" + ("" if trained else "   <-- expected a finite loss, "
+                                                         "3 optimizers and every weight moved"))
+    except Exception as e:  # a graph break under fullgraph=True lands here
+        trained = False
+        print(f"  {label:<28} {'failed':>14}   <-- {type(e).__name__}: {str(e)[:200]}")
+
+    label = "model: decoding"
+    try:
+        model.eval()
+        with autocast(dev):
+            out = generate(model, ids[:1, :8], 4)
+        decoded = tuple(out.shape) == (1, 12)
+        print(f"  {label:<28} {f'{out.shape[1] - 8} tokens':>14}" + ("" if decoded else "   <-- expected 4"))
+    except Exception as e:
+        decoded = False
+        print(f"  {label:<28} {'failed':>14}   <-- {type(e).__name__}: {str(e)[:200]}")
+    return trained and decoded
 
 
 def speed(dtype, use_fla: bool) -> None:
