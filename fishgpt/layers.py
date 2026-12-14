@@ -222,7 +222,11 @@ class GatedDeltaNet(nn.Module):
 
 
 class DecoderLayer(nn.Module):
-    """norm -> mixer (DeltaNet or attention) -> add, then norm -> feed-forward -> add."""
+    """norm -> mixer (DeltaNet or attention) -> add, then norm -> feed-forward -> add.
+
+    The feed-forward is a SwiGLU, or with config.num_experts > 0 a mixture of experts
+    (moe.SparseMoeBlock), whose router scores are appended to `router_logits` when given a list.
+    """
 
     def __init__(self, config: FishConfig, layer_type: str):
         super().__init__()
@@ -231,15 +235,27 @@ class DecoderLayer(nn.Module):
             self.linear_attn = GatedDeltaNet(config)
         else:
             self.self_attn = GatedAttention(config)
-        self.mlp = SwiGLU(config.hidden_size, config.intermediate_size)
+        self.is_moe = config.num_experts > 0
+        if self.is_moe:
+            from .moe import SparseMoeBlock  # imported here: moe.py builds on this module's SwiGLU
+
+            self.mlp = SparseMoeBlock(config)
+        else:
+            self.mlp = SwiGLU(config.hidden_size, config.intermediate_size)
         self.input_layernorm = ZeroCenteredRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = ZeroCenteredRMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, x, cos, sin, cache: FishCache | None = None, layer_idx: int | None = None):
+    def forward(self, x, cos, sin, cache: FishCache | None = None, layer_idx: int | None = None,
+                router_logits: list | None = None):
         h = self.input_layernorm(x)
         if self.layer_type == "linear_attention":
             h = self.linear_attn(h, cache, layer_idx)
         else:
             h = self.self_attn(h, cos, sin, cache, layer_idx)
         x = x + h
-        return x + self.mlp(self.post_attention_layernorm(x))
+        if not self.is_moe:
+            return x + self.mlp(self.post_attention_layernorm(x))
+        h, logits = self.mlp(self.post_attention_layernorm(x))
+        if router_logits is not None:
+            router_logits.append(logits)
+        return x + h

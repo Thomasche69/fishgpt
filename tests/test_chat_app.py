@@ -7,7 +7,7 @@ import torch
 
 gr = pytest.importorskip("gradio")
 
-from chat import NOTICE, build_app, history_messages, main, make_respond  # noqa: E402
+from chat import NOTICE, build_app, describe, history_messages, main, make_respond  # noqa: E402
 from fishgpt.config import FishConfig  # noqa: E402
 from fishgpt.model import FishGPT  # noqa: E402
 from test_chatbot import TINY  # noqa: E402
@@ -96,6 +96,19 @@ def test_the_page_says_what_model_it_is(tiny_model):
     assert "pretrain" not in chat_page.description
     pretrain_page = build_app(tiny_model, {"stage": "pretrain", "step": 8445, "eval_loss": 2.746})
     assert "pretrain" in pretrain_page.description
+
+
+def test_the_page_shows_active_parameters_for_an_moe_model(tiny_model):
+    torch.manual_seed(0)
+    moe = FishGPT(FishConfig(**TINY, mtp_num_layers=0, num_experts=8, num_experts_per_tok=2,
+                             moe_intermediate_size=16, shared_expert_intermediate_size=16)).eval()
+    info = {"stage": "chat", "step": 1234, "eval_loss": 1.75}
+    total, active = sum(p.numel() for p in moe.parameters()), moe.num_active_params(include_mtp=True)
+    assert active < total
+    assert describe(moe, info).startswith(f"{total / 1e6:.1f}M parameters, {active / 1e6:.1f}M active per token · chat stage")
+    dense = describe(tiny_model, info)
+    assert "active per token" not in dense
+    assert dense.startswith(f"{sum(p.numel() for p in tiny_model.parameters()) / 1e6:.1f}M parameters · chat stage")
 
 
 def test_a_file_that_isnt_the_model_is_reported_not_crashed(tmp_path, capsys):

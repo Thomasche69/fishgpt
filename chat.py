@@ -96,7 +96,9 @@ def make_respond(model) -> Callable[[str, list, str, float, float, int], Iterato
 def describe(model, info: dict) -> str:
     stage, step, loss = info.get("stage"), info.get("step"), info.get("eval_loss")
     params = sum(p.numel() for p in model.parameters())
-    facts = [f"{params / 1e6:.1f}M parameters", f"{stage or 'unknown'} stage"]
+    active = model.num_active_params(include_mtp=True)  # below params for a mixture of experts
+    size = f"{params / 1e6:.1f}M parameters" + (f", {active / 1e6:.1f}M active per token" if active < params else "")
+    facts = [size, f"{stage or 'unknown'} stage"]
     facts += [f"step {step:,}"] if step is not None else []
     facts += [f"val loss {loss:.3f}"] if loss is not None else []
     text = " · ".join(facts) + " · runs only on this computer"

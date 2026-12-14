@@ -5,6 +5,9 @@
 
 An optional multi-token-prediction (MTP) head predicts the token after next. It reads the
 main model's last hidden state at position t together with the embedding of token t+1.
+
+With config.num_experts > 0, every layer's feed-forward is a mixture of experts (moe.py), and
+the loss adds a load-balancing term.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import torch.nn.functional as F
 from .cache import FishCache
 from .config import FishConfig
 from .layers import DecoderLayer, GatedDeltaNet, GatedRMSNorm, RotaryEmbedding, ZeroCenteredRMSNorm
+from .moe import SparseMoeBlock, balance_loss, expert_counts
 
 
 @dataclass
@@ -65,9 +69,24 @@ class FishGPT(nn.Module):
             with torch.no_grad():
                 nn.init.ones_(module.dt_bias)
                 module.A_log.copy_(torch.empty_like(module.A_log).uniform_(0.01, 16).log_())
+        elif isinstance(module, SparseMoeBlock):  # its router and stacked experts aren't nn.Linear
+            for weight in (module.gate.weight, module.experts.gate_up_proj, module.experts.down_proj):
+                nn.init.normal_(weight, mean=0.0, std=std)
 
     def num_params(self, include_mtp: bool = True) -> int:
         return sum(p.numel() for name, p in self.named_parameters() if include_mtp or not name.startswith("mtp."))
+
+    def num_active_params(self, include_mtp: bool = False) -> int:
+        """The parameters one token uses: all of them, except in each MoE layer the routed
+        experts it isn't sent to (it uses num_experts_per_tok of them, plus the shared expert,
+        the router and the shared expert's gate). The same as num_params for a dense model."""
+        cfg = self.config
+        unused = 0
+        for name, module in self.named_modules():
+            if isinstance(module, SparseMoeBlock) and (include_mtp or not name.startswith("mtp.")):
+                per_expert = (module.experts.gate_up_proj.numel() + module.experts.down_proj.numel()) // cfg.num_experts
+                unused += (cfg.num_experts - cfg.num_experts_per_tok) * per_expert
+        return self.num_params(include_mtp) - unused
 
     # ---- running ------------------------------------------------------------------------
 
@@ -85,15 +104,16 @@ class FishGPT(nn.Module):
             mtp_logits = self.output_layer(self._mtp_hidden(input_ids, h, positions))
         return FishOutput(logits=logits, hidden=h, mtp_logits=mtp_logits)
 
-    def _trunk(self, input_ids: torch.Tensor, cache: FishCache | None = None):
-        """Embedding and all decoder layers: the last hidden state, before the final norm."""
+    def _trunk(self, input_ids: torch.Tensor, cache: FishCache | None = None, router_logits: list | None = None):
+        """Embedding and all decoder layers: the last hidden state, before the final norm.
+        Given a list, an MoE model's layers append their router scores to it, in order."""
         time = input_ids.shape[1]
         start = cache.seq_len if cache is not None else 0
         positions = torch.arange(start, start + time, device=input_ids.device)
         h = self.embed_tokens(input_ids)
         cos, sin = self.rotary(positions, h.dtype)
         for i, layer in enumerate(self.layers):
-            h = layer(h, cos, sin, cache, i)
+            h = layer(h, cos, sin, cache, i, router_logits)
         if cache is not None:
             cache.seq_len += time
         return h, positions
@@ -123,13 +143,18 @@ class FishGPT(nn.Module):
         and cross-entropy keeps more copies for the backward pass. So the loss is computed
         `chunk_tokens` tokens at a time, and each chunk's scores are recomputed during the
         backward pass instead of kept. Same result, a fraction of the memory.
+
+        An MoE model adds router_aux_loss_coef x the balancing loss (moe.balance_loss over the
+        main layers' routers, not the MTP head's). It reports that loss before the weight as
+        parts["balance"], and parts["expert_counts"]: token copies per (layer, expert).
         """
 
         def targets(shift: int) -> torch.Tensor:
             t = input_ids[:, shift:]
             return t if loss_mask is None else t.masked_fill(~loss_mask[:, shift:].bool(), IGNORE)
 
-        h, positions = self._trunk(input_ids)
+        router_logits = [] if self.config.num_experts > 0 else None
+        h, positions = self._trunk(input_ids, router_logits=router_logits)
         weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
         main = chunked_cross_entropy(self.norm(h)[:, :-1], weight, targets(1), chunk_tokens)
         parts = {"main": main.detach()}
@@ -139,6 +164,12 @@ class FishGPT(nn.Module):
             mtp = chunked_cross_entropy(mtp_h, weight, targets(2), chunk_tokens)
             parts["mtp"] = mtp.detach()
             total = total + mtp_weight * mtp
+        if router_logits is not None:
+            top_k = self.config.num_experts_per_tok
+            balance = balance_loss(router_logits, top_k)
+            parts["balance"] = balance.detach()
+            parts["expert_counts"] = expert_counts(router_logits, top_k)
+            total = total + self.config.router_aux_loss_coef * balance
         return total, parts
 
 
@@ -169,8 +200,9 @@ def describe(model: FishGPT) -> str:
     cfg = model.config
     n_attn = cfg.layer_types.count("full_attention")
     body = model.num_params(include_mtp=False) - cfg.vocab_size * cfg.hidden_size
+    active = f" ({model.num_active_params() / 1e6:.1f}M active per token)" if cfg.num_experts > 0 else ""
     return (
         f"width {cfg.hidden_size}, {cfg.num_layers} layers ({cfg.num_layers - n_attn} DeltaNet + {n_attn} attention), "
-        f"vocab {cfg.vocab_size:,}: {model.num_params(include_mtp=False) / 1e6:.1f}M parameters "
+        f"vocab {cfg.vocab_size:,}: {model.num_params(include_mtp=False) / 1e6:.1f}M parameters{active} "
         f"({body / 1e6:.1f}M in the layers), plus {(model.num_params() - model.num_params(False)) / 1e6:.1f}M MTP"
     )
