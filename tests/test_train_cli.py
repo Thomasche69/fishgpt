@@ -4,11 +4,13 @@ import json
 from dataclasses import asdict
 
 import numpy as np
+import pytest
 import torch
 
 from fishgpt.config import FishConfig
 from fishgpt.data.chat import render
 from fishgpt.data.hub import LocalStore
+from fishgpt.train.loop import TrainConfig
 from test_data import fake_dataset  # noqa: F401  (a pytest fixture)
 from train import main, prompt_ids
 
@@ -123,3 +125,52 @@ def test_init_from_accepts_a_file_saved_before_the_moe_settings(tmp_path, fake_d
          store=fake_dataset, work=tmp_path / "w", model_config=config)
     printed = capsys.readouterr().out
     assert "initial weights from" in printed and "holds a different model" not in printed
+
+
+MOE = dict(TINY, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, shared_expert_intermediate_size=16)
+
+
+def test_tokens_sets_the_number_of_steps(tmp_path, fake_dataset):  # noqa: F811
+    out = tmp_path / "pre"
+    args = ["pretrain", "--out", str(out), "--tokens", "640", "--no-samples", *SMALL_RUN]
+    assert main(args, store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**TINY)) == 0
+    assert [e["step"] for e in entries(out) if "loss" in e][-1] == 5
+
+
+def test_tokens_below_one_step_is_refused(tmp_path, fake_dataset, capsys):  # noqa: F811
+    with pytest.raises(ValueError, match="tokens"):
+        TrainConfig(tokens=64, seq_len=32, micro_batch=2, batch_tokens=128)
+    args = ["pretrain", "--out", str(tmp_path / "pre"), "--tokens", "64", "--no-samples", *SMALL_RUN]
+    assert main(args, store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**TINY)) == 2
+    assert "tokens" in capsys.readouterr().out
+
+
+def moe_run(tmp_path, fake_dataset, out, *extra):  # noqa: F811
+    args = ["pretrain", "--out", str(out), "--tokens", "640", "--no-samples", *SMALL_RUN, *extra]
+    return main(args, store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**MOE))
+
+
+def test_an_moe_run_logs_balance_and_expert_use(tmp_path, fake_dataset):  # noqa: F811
+    out = tmp_path / "moe"
+    assert moe_run(tmp_path, fake_dataset, out, "--log-every", "1") == 0
+    trains = [e for e in entries(out) if "loss" in e]
+    assert len(trains) == 5
+    for e in trains:
+        assert e["balance_loss"] > 0 and e["expert_min_share"] <= 1 <= e["expert_max_share"]
+        assert "memory_gb" not in e  # CPU
+
+
+def test_a_dense_run_logs_no_moe_fields(tmp_path, fake_dataset):  # noqa: F811
+    out = tmp_path / "dense"
+    args = ["pretrain", "--out", str(out), "--tokens", "640", "--no-samples", *SMALL_RUN, "--log-every", "1"]
+    assert main(args, store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**TINY)) == 0
+    trains = [e for e in entries(out) if "loss" in e]
+    assert trains and not any({"balance_loss", "expert_min_share", "expert_max_share"} & set(e) for e in trains)
+
+
+def test_an_moe_run_resumes_exactly(tmp_path, fake_dataset):  # noqa: F811
+    assert moe_run(tmp_path, fake_dataset, tmp_path / "a") == 0
+    assert moe_run(tmp_path, fake_dataset, tmp_path / "b", "--stop-at-step", "2") == 0
+    assert moe_run(tmp_path, fake_dataset, tmp_path / "b") == 0
+    a, b = (torch.load(d / "final.pt")["model"] for d in (tmp_path / "a", tmp_path / "b"))
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)

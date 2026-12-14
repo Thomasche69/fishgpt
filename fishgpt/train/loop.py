@@ -39,6 +39,7 @@ class TrainConfig:
     micro_batch: int = 8             # rows per forward/backward pass: 8 is fastest for fish_s on an L4 (10 GB compiled)
     batch_tokens: int = 2**19        # tokens per optimizer step (about 0.5M)
     epochs: float = 1.0              # passes over the training data
+    tokens: int | None = None        # train on this many tokens (rounded down to whole steps) instead of `epochs`
     lr: float = 2e-3                 # shared by Muon and AdamW (Muon's updates are scaled to match AdamW's)
     weight_decay: float = 0.1
     warmup_steps: int = 200
@@ -62,6 +63,8 @@ class TrainConfig:
                              f"of {self.micro_batch} x {self.seq_len} tokens")
         if self.epochs <= 0 or not 0 < self.decay_fraction <= 1:
             raise ValueError("epochs must be > 0 and decay_fraction in (0, 1]")
+        if self.tokens is not None and self.tokens < self.batch_tokens:
+            raise ValueError(f"tokens {self.tokens:,} is under one step of {self.batch_tokens:,} tokens")
 
     @property
     def accumulation(self) -> int:
@@ -69,7 +72,7 @@ class TrainConfig:
 
 
 # Settings that change what the run computes: a resumed run must use the same ones.
-FIXED = ("stage", "seq_len", "micro_batch", "batch_tokens", "epochs", "lr", "weight_decay", "warmup_steps",
+FIXED = ("stage", "seq_len", "micro_batch", "batch_tokens", "epochs", "tokens", "lr", "weight_decay", "warmup_steps",
          "decay_fraction", "grad_clip", "mtp_weight", "seed")
 
 
@@ -86,14 +89,19 @@ def n_targets(ids: torch.Tensor, mask: torch.Tensor | None) -> int:
     return ids[:, 1:].numel() if mask is None else int(mask[:, 1:].sum())
 
 
-def accumulate_gradients(model, batches, mtp_weight: float, device: torch.device, loss_fn=None) -> tuple[torch.Tensor, int]:
+def accumulate_gradients(model, batches, mtp_weight: float, device: torch.device,
+                         loss_fn=None) -> tuple[torch.Tensor, int, dict]:
     """Forward and backward over the micro-batches of one step, each weighted by its share of
-    the step's target tokens. Returns the step's mean next-token loss and its token count.
+    the step's target tokens. Returns the step's mean next-token loss, its token count, and for an
+    MoE model {"balance": the token-weighted mean balancing loss, "expert_counts": (layers, experts)
+    token copies summed over the step} (an empty dict for a dense one). Nothing here waits for the
+    GPU: the MoE numbers stay tensors until a log line needs them.
     (The MTP loss uses the same weights: exact without a mask, close with one.)"""
     loss_fn = loss_fn or model.loss
     counts = [n_targets(ids, mask) for ids, mask in batches]
     total = max(sum(counts), 1)
     main = torch.zeros((), device=device)
+    moe: dict = {}
     for (ids, mask), n in zip(batches, counts):
         ids = ids.to(device, non_blocking=True)
         mask = None if mask is None else mask.to(device, non_blocking=True)
@@ -101,7 +109,21 @@ def accumulate_gradients(model, batches, mtp_weight: float, device: torch.device
             loss, parts = loss_fn(ids, mtp_weight=mtp_weight, loss_mask=mask)
         (loss * (n / total)).backward()
         main = main + parts["main"].float() * (n / total)
-    return main, total
+        if "balance" in parts:
+            balance = parts["balance"].float() * (n / total)
+            moe["balance"] = moe["balance"] + balance if moe else balance
+            moe["expert_counts"] = moe["expert_counts"] + parts["expert_counts"] if "expert_counts" in moe \
+                else parts["expert_counts"]
+    return main, total, moe
+
+
+def expert_shares(counts: torch.Tensor) -> tuple[float, float] | None:
+    """The least and most used (layer, expert) as a multiple of an even share: 1.0 is perfectly
+    balanced, 0.0 an expert nobody used. None if nothing was routed. `counts` is (layers, experts)."""
+    if not counts.sum():
+        return None
+    shares = counts / (counts.sum(1, keepdim=True) / counts.shape[1])
+    return float(shares.min()), float(shares.max())
 
 
 @torch.no_grad()
@@ -149,9 +171,11 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     metrics, chart = out / "metrics.jsonl", out / "loss.png"
-    total_steps = int(cfg.epochs * stream.tokens_per_epoch) // cfg.batch_tokens
+    # The stream starts the next epoch when it runs out, so `tokens` may be more than one pass.
+    total_steps = (cfg.tokens if cfg.tokens is not None else int(cfg.epochs * stream.tokens_per_epoch)) // cfg.batch_tokens
     if total_steps < 2:
-        raise ValueError(f"{cfg.epochs} epochs of {stream.tokens_per_epoch:,} tokens is under 2 steps of {cfg.batch_tokens:,}")
+        what = f"{cfg.tokens:,} tokens" if cfg.tokens is not None else f"{cfg.epochs} epochs of {stream.tokens_per_epoch:,} tokens"
+        raise ValueError(f"{what} is under 2 steps of {cfg.batch_tokens:,}")
     decay_steps = max(1, round(cfg.decay_fraction * total_steps))
     warmup_steps = min(cfg.warmup_steps, total_steps - decay_steps)
 
@@ -181,7 +205,9 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
         log(f"starting: {total_steps:,} steps of {cfg.batch_tokens:,} tokens ({cfg.accumulation} x "
             f"{cfg.micro_batch} x {cfg.seq_len}), warmup {warmup_steps}, decay over the last {decay_steps}; "
             f"Muon {sum(p.numel() for p in groups['muon']) / 1e6:.1f}M parameters, AdamW "
-            f"{sum(p.numel() for g in ('adamw_decay', 'adamw_no_decay') for p in groups[g]) / 1e6:.1f}M")
+            f"{sum(p.numel() for g in ('adamw_decay', 'adamw_no_decay') for p in groups[g]) / 1e6:.1f}M"
+            + (f", BatchedMuon {sum(p.numel() for p in groups['muon_batched']) / 1e6:.1f}M"
+               if groups["muon_batched"] else ""))
 
     loss_fn = model.loss
     if wants_compile(cfg, device):
@@ -189,6 +215,7 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
         log("compiling the loss: the first step takes a minute or two longer")
     session_start = last_save = window_start = time.monotonic()
     window_tokens, eval_loss = 0, None
+    window_counts = None  # expert use since the last log line, a tensor until the line is written
     loader_state = stream.state_dict()  # where the next step starts reading
 
     def elapsed() -> float:
@@ -234,7 +261,7 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
         while True:
             if (step % cfg.eval_every == 0 and step != resumed_at) or step == total_steps:
                 eval_loss = evaluate(model, eval_batches, device)
-                record({"step": step, "tokens": tokens, "eval_loss": eval_loss})
+                record({"step": step, "tokens": tokens, "eval_loss": eval_loss, "minutes": elapsed() / 60})
                 log(f"step {step:,}: eval loss {eval_loss:.4f}")
                 if samples is not None:
                     for text in samples(model):
@@ -250,9 +277,11 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
                 return {"status": "paused", "step": step, "eval_loss": eval_loss}
 
             batches = [stream.next_batch() for _ in range(cfg.accumulation)]
-            main, _ = accumulate_gradients(model, batches, cfg.mtp_weight, device, loss_fn)
+            main, _, moe = accumulate_gradients(model, batches, cfg.mtp_weight, device, loss_fn)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip))
             loss = main.item()
+            if moe:
+                window_counts = moe["expert_counts"] if window_counts is None else window_counts + moe["expert_counts"]
             for name, value in (("loss", loss), ("gradient", grad_norm)):
                 if not math.isfinite(value):
                     raise FloatingPointError(f"the {name} became {value} at step {step}, before the weights "
@@ -271,8 +300,17 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
                 per_second = window_tokens / max(now - window_start, 1e-9)
                 left = (total_steps - step) * cfg.batch_tokens / per_second / 3600
                 lr = optimizers[0].param_groups[0]["lr"]
-                record({"step": step, "tokens": tokens, "loss": loss, "lr": lr, "grad_norm": grad_norm,
-                        "tokens_per_s": per_second, "minutes": elapsed() / 60})
+                entry = {"step": step, "tokens": tokens, "loss": loss, "lr": lr, "grad_norm": grad_norm,
+                         "tokens_per_s": per_second, "minutes": elapsed() / 60}
+                if device.type == "cuda":  # the peak so far, for every model
+                    entry["memory_gb"] = torch.cuda.max_memory_allocated(device) / 1e9
+                if moe:
+                    entry["balance_loss"] = float(moe["balance"])
+                    shares = expert_shares(window_counts)
+                    if shares is not None:
+                        entry["expert_min_share"], entry["expert_max_share"] = shares
+                    window_counts = None
+                record(entry)
                 log(f"step {step:,}/{total_steps:,} | loss {loss:.4f} | lr {lr:.2e} | grad {grad_norm:.2f} | "
                     f"{per_second:,.0f} tok/s | {tokens / 1e9:.2f}B tokens | {elapsed() / 60:.1f} min, ~{left:.1f} h left")
                 window_start, window_tokens = now, 0

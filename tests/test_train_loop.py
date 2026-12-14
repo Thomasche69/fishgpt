@@ -12,7 +12,7 @@ from fishgpt.config import FishConfig
 from fishgpt.model import FishGPT
 from fishgpt.train.checkpoint import Checkpoints
 from fishgpt.train.loader import ChatStream, PretrainStream
-from fishgpt.train.loop import TrainConfig, _check_same, accumulate_gradients, train, wants_compile
+from fishgpt.train.loop import TrainConfig, _check_same, accumulate_gradients, expert_shares, train, wants_compile
 
 VOCAB = 97
 SEQ = 16
@@ -212,3 +212,71 @@ def test_resume_accepts_a_checkpoint_saved_before_the_moe_settings():
     _check_same(cfg, model, state)
     with pytest.raises(ValueError, match="size or shape"):
         _check_same(cfg, model, {**state, "model_config": {**old, "hidden_size": 128}})
+
+
+def test_expert_shares():
+    assert expert_shares(torch.tensor([[4, 4, 0, 8]])) == (0.0, 2.0)
+    assert expert_shares(torch.zeros(2, 4, dtype=torch.long)) is None
+
+
+def test_a_checkpoint_saved_before_tokens_existed_resumes():
+    model = tiny_model()
+    saved = {k: v for k, v in asdict(config()).items() if k != "tokens"}
+    _check_same(config(), model, {"train_config": saved, "model_config": asdict(model.config)})  # raises nothing
+
+
+def test_tokens_must_cover_a_step():
+    with pytest.raises(ValueError, match="tokens"):
+        config(tokens=config().batch_tokens - 1)
+
+
+def test_dense_accumulation_returns_no_moe_parts():
+    batches = [(ids, None) for ids, _ in chat_batches()]
+    _, _, moe = accumulate_gradients(tiny_model(), batches, mtp_weight=0.0, device=torch.device("cpu"))
+    assert moe == {}
+
+
+def tiny_moe_model(seed=0):
+    torch.manual_seed(seed)
+    return FishGPT(FishConfig(
+        vocab_size=VOCAB, hidden_size=64, num_layers=4, intermediate_size=96, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4,
+        linear_key_head_dim=16, linear_value_head_dim=16, chunk_size=8,
+        num_experts=4, num_experts_per_tok=2, moe_intermediate_size=32, shared_expert_intermediate_size=32,
+    ))
+
+
+def test_moe_accumulation_returns_the_balance_and_summed_counts():
+    batches = [(ids, None) for ids, _ in chat_batches()]
+    model = tiny_moe_model()
+    _, total, moe = accumulate_gradients(model, batches, mtp_weight=0.0, device=torch.device("cpu"))
+    assert moe["balance"].ndim == 0 and moe["balance"] > 0
+    assert moe["expert_counts"].shape == (4, 4)
+    # every token is routed to 2 experts in every layer
+    assert moe["expert_counts"].sum(1).tolist() == [total_tokens(batches) * 2] * 4
+
+
+def total_tokens(batches):
+    return sum(ids.numel() for ids, _ in batches)
+
+
+def test_eval_entries_record_minutes(tmp_path):
+    run(tmp_path, tmp_path / "a", config())
+    entries = [json.loads(line) for line in (tmp_path / "a" / "metrics.jsonl").read_text().splitlines()]
+    evals = [e for e in entries if "eval_loss" in e]
+    assert evals and all(e["minutes"] >= 0 for e in evals)
+    assert [e["minutes"] for e in evals] == sorted(e["minutes"] for e in evals)
+    assert not any("memory_gb" in e for e in entries)  # peak GPU memory is logged on CUDA only
+
+
+def test_the_start_line_counts_the_expert_parameters_for_moe_only(tmp_path):
+    lines = []
+    paths, sizes = shards(tmp_path)
+    for name, model in (("dense", tiny_model()), ("moe", tiny_moe_model())):
+        cfg = config(stop_at_step=0)
+        stream = PretrainStream(sizes, lambda i: paths[i], cfg.seq_len, cfg.micro_batch)
+        out = tmp_path / name
+        train(cfg, model, stream, [stream.next_batch()], Checkpoints(out, log=lambda m: None), out,
+              torch.device("cpu"), log=lines.append)
+    starts = [line for line in lines if line.startswith("starting")]
+    assert len(starts) == 2 and "BatchedMuon" not in starts[0] and "BatchedMuon" in starts[1]
