@@ -1,15 +1,20 @@
-"""Check 7, for a Colab GPU. The kernel check passed on a T4 (fp16) and an L4 (bf16); on an
+"""Checks 7 and 8, for a Colab GPU. Check 7 passed on a T4 (fp16) and an L4 (bf16); on an
 A100 only the speed test is still needed, and only when the owner approves the session.
 
     !pip install -q fla-core==0.6.0
-    !python -u gpu_check.py            # everything
+    !python -u gpu_check.py            # check 7, everything
     !python -u gpu_check.py 2 3        # only kernel comparisons 2 and 3
     !python -u gpu_check.py speed      # only the speed test
+    !python -u gpu_check.py 8          # only check 8, the mixture-of-experts kernels (A100, L4, H100)
 
 1. The flash-linear-attention kernel gives the same outputs and gradients as our chunked
    PyTorch version, in the precision this GPU trains in (bf16, or fp16 on a T4).
 2. A fish_s forward and backward pass runs, and how many tokens per second it manages with
    each kernel.
+
+Check 8 (needs no fla-core): for a fish_s_moe-sized block of routed experts, the grouped path
+(torch's grouped_mm, bf16) gives the same output and gradients as the loop in float32; it also
+compiles as one graph, and an expert that gets no tokens gets exactly zero gradient.
 
 It says what it's doing before each step, so if the runtime dies the last line shows where.
 """
@@ -22,6 +27,7 @@ import torch
 from fishgpt.config import fish_s
 from fishgpt.kernels.gated_delta import chunk_gated_delta_rule, fla_available, fla_gated_delta_rule
 from fishgpt.model import FishGPT
+from fishgpt.moe import experts_grouped, experts_loop, route
 
 # (batch, time, key heads, value heads). The 2nd has more value heads than key heads.
 COMPARISONS = [(2, 512, 4, 4), (2, 300, 4, 8), (1, 2048, 8, 8)]
@@ -31,6 +37,11 @@ def main(args: list[str]) -> None:
     if not torch.cuda.is_available():
         print("No CUDA GPU here. Switch the runtime to a T4 (or L4) GPU first.")
         return
+    if "8" in args:
+        run_check_8()
+        args = [a for a in args if a != "8"]
+        if not args:
+            return
     which = [int(a) for a in args if a.isdigit()] or ([] if args else [1, 2, 3])
     run_speed = not args or "speed" in args
     name = torch.cuda.get_device_name(0)
@@ -56,6 +67,19 @@ def main(args: list[str]) -> None:
         speed(dtype, use_fla=verdict.startswith(("PASS", "PARTIAL")))
     if which:
         print(f"\nCheck 7 result for comparisons {which}: {verdict}")
+
+
+def run_check_8() -> None:
+    """Check 8 in bf16, which grouped_mm needs (A100, L4 or H100; a T4 can't run it)."""
+    name = torch.cuda.get_device_name(0)
+    major, minor = torch.cuda.get_device_capability(0)
+    print(f"GPU: {name} (compute capability {major}.{minor}), check 8 in bfloat16")
+    try:
+        ok = compare_moe("cuda", torch.bfloat16)
+    except Exception as e:  # e.g. a torch without F.grouped_mm, or a GPU that can't run it
+        print(f"\ngrouped_mm failed to run here: {type(e).__name__}: {str(e)[:300]}")
+        ok = False
+    print(f"\nCheck 8 result: {'PASS' if ok else 'FAIL'}")
 
 
 NAMES = ["output", "final memory", "grad q", "grad k", "grad v", "grad g", "grad beta"]
@@ -123,6 +147,75 @@ def compare_kernels(dtype, comparisons) -> bool:
     if torch.cuda.get_device_capability(0)[0] >= 8:
         print("  (on this GPU fla's float32 matrix products run in TF32, hence ~1e-3 rather than ~1e-6)")
     return ok
+
+
+def compare_moe(device: str, dtype: torch.dtype, mm=None, tokens: int = 4096) -> bool:
+    """Check 8: fish_s_moe-sized routed experts (d 512, 64 experts, 4 per token, width 352).
+    1. The grouped path in `dtype` against the loop in float32: the output and the gradients of x,
+       gate_up_proj and down_proj. Pass: relative RMS error under 2e-2 for each.
+    2. The grouped path under torch.compile(fullgraph=True) compiles as one graph and matches eager.
+    3. An expert that gets no tokens gets exactly zero gradient in both weights.
+    `mm=None` means F.grouped_mm; the CPU test passes a stand-in.
+    """
+    d, num_experts, k, f = 512, 64, 4, 352
+    low = str(dtype).replace("torch.", "")
+    limit = 2e-2
+    print(f"\nMixture-of-experts kernels, grouped path in {low} vs the loop in float32 "
+          f"({tokens} tokens, {num_experts} experts, {k} per token, width {f}):")
+    print(f"  {'':<28} {'typical error':>14}")
+    gen = torch.Generator(device="cpu").manual_seed(0)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen).to(device)
+
+    logits = rand(tokens, num_experts)
+    x32, grad_out = rand(tokens, d), rand(tokens, d)
+    gate_up32 = rand(num_experts, 2 * f, d) / d**0.5
+    down32 = rand(num_experts, d, f) / f**0.5
+    # Round to the low precision once, so both paths start from identical numbers.
+    x32, gate_up32, down32 = (t.to(dtype).float() for t in (x32, gate_up32, down32))
+
+    def run(fn, routed, leaf_dtype, **kw):
+        """Output and gradients of one implementation, for the given routing (weights, indices)."""
+        leaves = [t.to(leaf_dtype).clone().requires_grad_() for t in (x32, gate_up32, down32)]
+        out = fn(leaves[0], routed[1], routed[0], leaves[1], leaves[2], **kw)
+        out.backward(grad_out.to(out.dtype))
+        return [out.detach().float()] + [t.grad.float() for t in leaves], leaves
+
+    ok = True
+    print("  ... running the loop in float32, then the grouped path", flush=True)
+    routed = route(logits, k)
+    ref, _ = run(experts_loop, routed, torch.float32)
+    got, _ = run(experts_grouped, routed, dtype, mm=mm)
+    for label, r, t in zip(["output", "grad x", "grad gate_up_proj", "grad down_proj"], ref, got):
+        rms, _ = errors(r, t)
+        good = rms < limit
+        ok &= good
+        print(f"  {label:<28} {rms:>14.1e}" + ("" if good else "   <-- too far"))
+
+    print("  ... compiling the grouped path as one graph", flush=True)
+    try:
+        compiled = torch.compile(lambda *a: experts_grouped(*a, mm=mm), fullgraph=True,
+                                 backend="inductor" if device == "cuda" else "eager")
+        with torch.no_grad():
+            args = [x32.to(dtype), routed[1], routed[0], gate_up32.to(dtype), down32.to(dtype)]
+            rms, _ = errors(experts_grouped(*args, mm=mm).float(), compiled(*args).float())
+        good = rms < limit
+        print(f"  {'compiled matches eager':<28} {rms:>14.1e}" + ("" if good else "   <-- too far"))
+    except Exception as e:  # a graph break under fullgraph=True lands here
+        good = False
+        print(f"  {'compiled matches eager':<28} {'failed':>14}   <-- {type(e).__name__}: {str(e)[:200]}")
+    ok &= good
+
+    print("  ... routing so expert 0 gets no tokens", flush=True)
+    logits[:, 0] = float("-inf")
+    _, leaves = run(experts_grouped, route(logits, k), dtype, mm=mm)
+    biggest = max(leaves[1].grad[0].abs().max().item(), leaves[2].grad[0].abs().max().item())
+    good = biggest == 0
+    ok &= good
+    print(f"  {'empty expert: gradient':<28} {biggest:>14.1e}" + ("" if good else "   <-- not zero"))
+    print(f"  (pass: typical error under {limit:.0e}; compiled output matches; the empty expert's gradient is exactly 0)")
+    return bool(ok)
 
 
 def speed(dtype, use_fla: bool) -> None:

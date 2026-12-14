@@ -77,6 +77,51 @@ python train.py --help    # every setting has a flag
   end, `final.pt` with the weights. Each evaluation also prints a few sample continuations.
   To draw the chart again from a run's metrics: `python -m fishgpt.train.plot runs/<run>`.
 
+## Mixture of experts
+
+A mixture of experts (MoE) swaps each layer's feed-forward block for 64 small ones, the
+experts. A router picks 4 for each token, and a shared expert that every token uses runs
+beside them. The model holds a lot of weights, but each token only uses a few, so it can learn
+more per unit of compute. `fish_s` and `fish_m` stay as they were (the old dense presets and
+their checkpoints are unchanged); the MoE presets are added beside them. The block is in
+`fishgpt/moe.py` and copies transformers' `Qwen3_5MoeSparseMoeBlock`.
+
+| preset | experts | total parameters | active per token |
+|---|---|---|---|
+| `fish_s_moe` | 64 × 352 wide, 4 per token, shared 352 | 476.6M | 87.3M |
+| `fish_m_moe` | 64 × 544 wide, 4 per token, shared 544 | 1,430.6M | 227.4M |
+
+(Sizes without the MTP head, measured from the code. For comparison `fish_s` is 87.5M and
+`fish_m` is 225.4M.) On a GPU with compute capability 8.0 or later (A100, L4, H100) in bf16
+the experts run as two grouped matrix multiplications, which `torch.compile` keeps as one
+graph; everywhere else (the Mac, a T4) they run as a loop with the same result. A small loss
+keeps the router from favouring a few experts. The expert weights train with `BatchedMuon`
+(`fishgpt/train/batched_muon.py`), which does what PyTorch's Muon does, matrix by matrix, but
+in one batch.
+
+**The pilot** decides whether the main run is `fish_m_moe` or dense `fish_m`. It runs from the
+"Pilot: dense vs MoE" cells of `colab.ipynb`, on an H100 you start yourself (about 30 compute
+units, about 1.5 hours):
+
+1. `python gpu_check.py 8` checks that the grouped expert kernels match the loop in bf16, that
+   they compile as one graph, and that an expert that gets no tokens gets no gradient.
+2. Four 6-minute speed tests (`fish_s`, `fish_s_moe`, `fish_m`, `fish_m_moe`, micro-batch 16)
+   measure tokens per second and memory. They run once; the numbers are saved.
+3. You type the GPU's units per hour (Colab's Resources panel). `pilot_report.py lengths`
+   makes the dense pilot 0.5B tokens, or shorter if both runs together would cost more than 25
+   units; under 0.3B tokens it stops and shows the numbers for you to decide.
+4. The dense pilot trains `fish_s` for that many tokens (`--tokens`), then the MoE pilot
+   trains `fish_s_moe` for the same GPU time, on the same data order and schedule shape.
+5. `pilot_report.py verdict` prints the numbers and draws both validation curves.
+
+The MoE passes only if all three hold: (1) its final validation loss is at least 0.03 below
+the dense pilot's; (2) `fish_m_moe` runs at least 70% as fast as `fish_m`; (3) every expert
+stays in use, meaning the mean of `expert_min_share` over the last 10% of the MoE pilot's log
+is at least 0.25. The report prints each criterion with pass or fail, the overall verdict
+(otherwise, fall back to dense `fish_m`), and what the main run's 550 units would buy for each
+model, from the measured speeds. `chat.py` works with an MoE checkpoint too; the Mac runs the
+loop path. The design is in `docs/superpowers/specs/2026-12-13-moe-pilot-design.md`.
+
 ## Chatting with the model
 
 `chat.py` opens a chat page in your browser for talking to the trained model, on the Mac,

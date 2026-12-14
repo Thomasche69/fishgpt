@@ -38,6 +38,7 @@ writing our own gated-delta kernel, with this build's tests as its reference.
 - Hyper-connections, mHC or Qwen's "gated residual". These come later as an experiment
   that is switched off by default, because they would break the weight check.
 - Qwen's vision encoder, MoE, sparse attention, sliding windows and YaRN.
+  (A mixture-of-experts variant was added later: see `docs/superpowers/specs/2026-12-13-moe-pilot-design.md`.)
 - Tensor-parallel layers (`ColumnParallelLinear` / `RowParallelLinear`). Training uses one
   GPU, so there's nothing to split, and the layers would add code without changing a
   single result. Every projection is a plain `nn.Linear`. Building them could be a small

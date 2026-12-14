@@ -363,3 +363,28 @@ def test_dense_models_are_unchanged():
     assert logits == []
     assert model.num_active_params() == model.num_params(include_mtp=False)
     assert "active" not in describe(model)
+
+
+def test_check_8_logic_passes_on_cpu(capsys):
+    from gpu_check import compare_moe
+
+    assert compare_moe("cpu", torch.float32, mm=reference_grouped_mm, tokens=256)
+    table = capsys.readouterr().out
+    assert "compiled" in table and "empty expert" in table
+
+
+def test_check_8_fails_when_the_grouped_path_is_wrong():
+    from gpu_check import compare_moe
+
+    def broken_mm(a, b, *, offs):
+        return reference_grouped_mm(a, b, offs=offs) * 1.5
+
+    assert not compare_moe("cpu", torch.float32, mm=broken_mm, tokens=256)
+
+
+def test_check_8_without_a_gpu_says_so_and_does_not_raise(monkeypatch, capsys):
+    import gpu_check
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    gpu_check.main(["8"])
+    assert "No CUDA GPU" in capsys.readouterr().out
