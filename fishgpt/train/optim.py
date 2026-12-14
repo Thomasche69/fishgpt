@@ -6,9 +6,13 @@ as a typical AdamW update, so both optimizers share one learning rate and one we
 
     Muon, weight decay      every nn.Linear weight in the decoder layers and the MTP head,
                             except each DeltaNet layer's two per-head gate projections
+    BatchedMuon, weight     the MoE experts' stacked 3-D weights (gate_up_proj and down_proj),
+    decay                   one matrix per expert (gate_up_proj: two, gate and up)
     AdamW, weight decay     the token embedding (also the output layer), an untied output
                             layer, the DeltaNet gate projections in_proj_a and in_proj_b,
-                            and the short conv1d weights
+                            the short conv1d weights, the MoE router, and each MoE block's
+                            shared_expert_gate (a Linear, but a single row: Muon is for
+                            hidden matrices)
     AdamW, no weight decay  every 1-D parameter: norm scales, A_log and dt_bias. Decaying
                             these would pull GatedRMSNorm's scale toward 0 and shift how fast
                             DeltaNet's memory forgets.
@@ -22,19 +26,32 @@ import torch
 import torch.nn as nn
 
 from ..layers import GatedDeltaNet
+from ..moe import SparseMoeBlock
+from .batched_muon import BatchedMuon
 
 
 def split_parameters(model: nn.Module) -> dict[str, list[nn.Parameter]]:
-    """Sort the trainable parameters into the three groups described above."""
+    """Sort the trainable parameters into the groups described above.
+
+    "muon_batched" is empty for a dense model. Within it, gate_up_proj parameters come first and
+    down_proj parameters second, in layer order (build_optimizers gives them different "chunks").
+    """
     linear = {id(m.weight) for m in model.modules() if isinstance(m, nn.Linear)}
     not_muon = {id(p) for m in model.modules() if isinstance(m, GatedDeltaNet)
                 for p in (m.in_proj_a.weight, m.in_proj_b.weight)}
+    blocks = [m for m in model.modules() if isinstance(m, SparseMoeBlock)]
+    not_muon.update(id(m.shared_expert_gate.weight) for m in blocks)
     head = getattr(model, "lm_head", None)
     if head is not None:
         not_muon.add(id(head.weight))
-    groups: dict[str, list[nn.Parameter]] = {"muon": [], "adamw_decay": [], "adamw_no_decay": []}
+    groups: dict[str, list[nn.Parameter]] = {"muon": [], "adamw_decay": [], "adamw_no_decay": [],
+                                             "muon_batched": []}
+    gate_up = [m.experts.gate_up_proj for m in blocks]
+    down = [m.experts.down_proj for m in blocks]
+    batched = {id(p) for p in gate_up + down}
+    groups["muon_batched"] = [p for p in gate_up + down if p.requires_grad]
     for p in model.parameters():
-        if not p.requires_grad:
+        if not p.requires_grad or id(p) in batched:
             continue
         if p.ndim < 2:
             groups["adamw_no_decay"].append(p)
@@ -47,7 +64,8 @@ def split_parameters(model: nn.Module) -> dict[str, list[nn.Parameter]]:
 
 def build_optimizers(model: nn.Module, lr: float, weight_decay: float = 0.1,
                      betas: tuple[float, float] = (0.9, 0.95), momentum: float = 0.95) -> list[torch.optim.Optimizer]:
-    """[Muon, AdamW], sharing one learning rate and one weight decay. Step both every update."""
+    """[Muon, AdamW] (plus a BatchedMuon for an MoE model), sharing one learning rate and one weight
+    decay. Step every optimizer in the list at every update."""
     groups = split_parameters(model)
     muon = torch.optim.Muon(groups["muon"], lr=lr, weight_decay=weight_decay, momentum=momentum,
                             nesterov=True, adjust_lr_fn="match_rms_adamw")
@@ -56,7 +74,15 @@ def build_optimizers(model: nn.Module, lr: float, weight_decay: float = 0.1,
          {"params": groups["adamw_no_decay"], "weight_decay": 0.0}],
         lr=lr, betas=betas, eps=1e-8,
     )
-    return [muon, adamw]
+    optimizers = [muon, adamw]
+    if groups["muon_batched"]:
+        # gate_up_proj (E, 2f, d) is a gate and an up matrix per expert; down_proj (E, d, f) is one.
+        n = len(groups["muon_batched"]) // 2
+        optimizers.append(BatchedMuon(
+            [{"params": groups["muon_batched"][:n], "chunks": 2},
+             {"params": groups["muon_batched"][n:], "chunks": 1}],
+            lr=lr, weight_decay=weight_decay, momentum=momentum, nesterov=True, adjust_lr_fn="match_rms_adamw"))
+    return optimizers
 
 
 def wsd(step: int, total_steps: int, warmup_steps: int, decay_steps: int) -> float:
