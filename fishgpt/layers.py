@@ -60,8 +60,12 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def forward(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        freqs = positions.float()[:, None] * self.inv_freq[None, :]
-        angles = torch.cat([freqs, freqs], dim=-1)
+        if positions.ndim == 2:  # [batch, time] per-document reset positions -> [batch, 1, time, rotary_dim]
+            freqs = positions.float()[..., None] * self.inv_freq[None, None, :]
+            angles = torch.cat([freqs, freqs], dim=-1)[:, None]
+        else:
+            freqs = positions.float()[:, None] * self.inv_freq[None, :]
+            angles = torch.cat([freqs, freqs], dim=-1)
         return angles.cos().to(dtype), angles.sin().to(dtype)
 
 
@@ -101,7 +105,8 @@ class GatedAttention(nn.Module):
         self.q_norm = ZeroCenteredRMSNorm(hd, config.rms_norm_eps)
         self.k_norm = ZeroCenteredRMSNorm(hd, config.rms_norm_eps)
 
-    def forward(self, x, cos, sin, cache: FishCache | None = None, layer_idx: int | None = None):
+    def forward(self, x, cos, sin, cache: FishCache | None = None, layer_idx: int | None = None,
+                doc_ids: torch.Tensor | None = None):
         batch, time, _ = x.shape
         query, gate = self.q_proj(x).view(batch, time, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
         gate = gate.reshape(batch, time, -1)
@@ -117,19 +122,23 @@ class GatedAttention(nn.Module):
                 v = torch.cat([past["v"], v], dim=2)
             cache.layers[layer_idx] = {"k": k, "v": v}
 
-        out = self._attend(q, k, v)
+        out = self._attend(q, k, v, doc_ids=doc_ids if cache is None else None)
         out = out.transpose(1, 2).reshape(batch, time, -1) * torch.sigmoid(gate)
         return self.o_proj(out)
 
-    def _attend(self, q, k, v):
+    def _attend(self, q, k, v, doc_ids: torch.Tensor | None = None):
         q_len, k_len = q.shape[2], k.shape[2]
         groups = self.num_heads // self.num_kv_heads
         if groups > 1 and not q.is_cuda:  # CUDA kernels share heads natively; elsewhere copy them
             k = k.repeat_interleave(groups, dim=1)
             v = v.repeat_interleave(groups, dim=1)
         extra = dict(scale=self.head_dim**-0.5, enable_gqa=groups > 1 and q.is_cuda)
-        if q_len == k_len:
+        if q_len == k_len and doc_ids is None:
             return F.scaled_dot_product_attention(q, k, v, is_causal=True, **extra)
+        if doc_ids is not None and q_len == k_len:
+            causal = torch.ones((q_len, k_len), dtype=torch.bool, device=q.device).tril()
+            same_doc = doc_ids[:, :, None] == doc_ids[:, None, :]
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=same_doc[:, None] & causal[None, None], **extra)
         # Continuing from a cache: query i sits at position (k_len - q_len + i).
         allowed = torch.arange(k_len, device=q.device)[None, :] <= (
             torch.arange(q_len, device=q.device)[:, None] + (k_len - q_len)
@@ -137,21 +146,28 @@ class GatedAttention(nn.Module):
         return F.scaled_dot_product_attention(q, k, v, attn_mask=allowed, **extra)
 
 
-def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor, doc_ids: torch.Tensor | None = None) -> torch.Tensor:
     """Each channel's own short filter. x is [batch, channels, time + K - 1], already left-padded.
 
-    The same as F.conv1d(x, weight, groups=channels). NVIDIA GPUs use that directly; elsewhere
-    PyTorch has no fast path for one-filter-per-channel convolution (on a Mac CPU it runs
-    each of the thousands of channels separately), so the K taps are added up directly.
+    The same as F.conv1d(x, weight, groups=channels). NVIDIA GPUs use that directly when doc_ids
+    is None; with doc_ids (packed documents/conversations) or off CUDA, the K taps are added up
+    directly so taps that cross a document boundary are zeroed without any host sync.
     """
-    if x.is_cuda:
+    if x.is_cuda and doc_ids is None:
         return F.conv1d(x, weight, groups=x.shape[1])
     taps = weight.shape[-1]
     time = x.shape[-1] - taps + 1
     w = weight[:, 0, :]  # [channels, K]
-    out = x[:, :, :time] * w[:, 0, None]
+    if doc_ids is None:
+        out = x[:, :, :time] * w[:, 0, None]
+        for j in range(1, taps):
+            out = out + x[:, :, j : j + time] * w[:, j, None]
+        return out
+    d_pad = F.pad(doc_ids, (taps - 1, 0), value=-1)
+    out = x[:, :, :time] * (d_pad[:, :time] == doc_ids)[:, None, :] * w[:, 0, None]
     for j in range(1, taps):
-        out = out + x[:, :, j : j + time] * w[:, j, None]
+        same = (d_pad[:, j : j + time] == doc_ids)[:, None, :]
+        out = out + x[:, :, j : j + time] * same * w[:, j, None]
     return out
 
 
@@ -182,7 +198,14 @@ class GatedDeltaNet(nn.Module):
         self.norm = GatedRMSNorm(self.v_dim, config.rms_norm_eps)
         self.out_proj = nn.Linear(self.value_width, d, bias=False)
 
-    def forward(self, x, cache: FishCache | None = None, layer_idx: int | None = None):
+    def forward(
+        self,
+        x,
+        cache: FishCache | None = None,
+        layer_idx: int | None = None,
+        doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+    ):
         batch, time, _ = x.shape
         past = cache.layers[layer_idx] if cache is not None else None
 
@@ -193,7 +216,7 @@ class GatedDeltaNet(nn.Module):
         else:
             mixed = torch.cat([past["conv"].to(mixed.dtype), mixed], dim=-1)
         conv_state = mixed[:, :, -(self.conv_kernel - 1) :]
-        mixed = F.silu(causal_depthwise_conv(mixed, self.conv1d.weight)).transpose(1, 2)
+        mixed = F.silu(causal_depthwise_conv(mixed, self.conv1d.weight, doc_ids=doc_ids if past is None else None)).transpose(1, 2)
 
         q, k, v = torch.split(mixed, [self.key_width, self.key_width, self.value_width], dim=-1)
         q = q.reshape(batch, time, self.num_k_heads, self.k_dim)
@@ -212,6 +235,7 @@ class GatedDeltaNet(nn.Module):
             chunk_size=self.chunk_size,
             initial_state=past["state"] if past is not None else None,
             output_final_state=cache is not None,
+            cu_seqlens=cu_seqlens if cache is None else None,
         )
         if cache is not None:
             cache.layers[layer_idx] = {"conv": conv_state, "state": state}
@@ -224,18 +248,18 @@ class GatedDeltaNet(nn.Module):
 class DecoderLayer(nn.Module):
     """norm -> mixer (DeltaNet or attention) -> add, then norm -> feed-forward -> add.
 
-    The feed-forward is a SwiGLU, or with config.num_experts > 0 a mixture of experts
-    (moe.SparseMoeBlock), whose router scores are appended to `router_logits` when given a list.
+    The feed-forward is a SwiGLU, or with config.num_experts > 0 (and not force_dense) a mixture
+    of experts (moe.SparseMoeBlock), whose router scores are appended to `router_logits`.
     """
 
-    def __init__(self, config: FishConfig, layer_type: str):
+    def __init__(self, config: FishConfig, layer_type: str, force_dense: bool = False):
         super().__init__()
         self.layer_type = layer_type
         if layer_type == "linear_attention":
             self.linear_attn = GatedDeltaNet(config)
         else:
             self.self_attn = GatedAttention(config)
-        self.is_moe = config.num_experts > 0
+        self.is_moe = config.num_experts > 0 and not force_dense
         if self.is_moe:
             from .moe import SparseMoeBlock  # imported here: moe.py builds on this module's SwiGLU
 
@@ -245,13 +269,22 @@ class DecoderLayer(nn.Module):
         self.input_layernorm = ZeroCenteredRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = ZeroCenteredRMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, x, cos, sin, cache: FishCache | None = None, layer_idx: int | None = None,
-                router_logits: list | None = None):
+    def forward(
+        self,
+        x,
+        cos,
+        sin,
+        cache: FishCache | None = None,
+        layer_idx: int | None = None,
+        router_logits: list | None = None,
+        doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+    ):
         h = self.input_layernorm(x)
         if self.layer_type == "linear_attention":
-            h = self.linear_attn(h, cache, layer_idx)
+            h = self.linear_attn(h, cache, layer_idx, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
         else:
-            h = self.self_attn(h, cos, sin, cache, layer_idx)
+            h = self.self_attn(h, cos, sin, cache, layer_idx, doc_ids=doc_ids)
         x = x + h
         if not self.is_moe:
             return x + self.mlp(self.post_attention_layernorm(x))
@@ -259,3 +292,4 @@ class DecoderLayer(nn.Module):
         if router_logits is not None:
             router_logits.append(logits)
         return x + h
+

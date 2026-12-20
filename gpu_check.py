@@ -1,11 +1,14 @@
-"""Checks 7 and 8, for a Colab GPU. Check 7 passed on a T4 (fp16) and an L4 (bf16); on an
-A100 only the speed test is still needed, and only when the owner approves the session.
+"""Checks 7, 8 and 9, for a Colab GPU. Check 7 passed on a T4 (fp16) and an L4 (bf16); on a G4
+(RTX PRO 6000 Blackwell, sm_120) or A100 run checks 7, 8 and 9 before starting a big run.
 
-    !pip install -q fla-core==0.6.0
+    !pip install -q fla-core==0.6.0 liger-kernel
     !python -u gpu_check.py            # check 7, everything
     !python -u gpu_check.py 2 3        # only kernel comparisons 2 and 3
-    !python -u gpu_check.py speed      # only the speed test
-    !python -u gpu_check.py 8          # only check 8, the mixture-of-experts kernels (A100, L4, H100)
+    !python -u gpu_check.py speed      # only the fish_s speed test
+    !python -u gpu_check.py 8          # check 8: mixture-of-experts kernels (A100, L4, G4, H100)
+    !python -u gpu_check.py 9          # check 9: Phase A (Liger CE, fla cu_seqlens isolation, dense MTP + z-loss)
+    !python -u gpu_check.py g4         # G4 throughput probe (fish_l and fish_m_moe at seq_len=2048)
+    !python -u gpu_check.py 7 8 9      # run checks 7, 8 and 9 in order
 
 1. The flash-linear-attention kernel gives the same outputs and gradients as our chunked
    PyTorch version, in the precision this GPU trains in (bf16, or fp16 on a T4).
@@ -18,6 +21,14 @@ compiles as one graph, and an expert that gets no tokens gets exactly zero gradi
 MoE model does what training does: float32 weights under bf16 autocast, the loss compiled as one
 graph, backward, one step of all three optimizers; and it decodes a few tokens, as the samples do.
 
+Check 9 (Phase A upgrades):
+1. Liger fused linear cross-entropy parity in bf16 (unmasked + IGNORE-masked, eager + compiled)
+   against checkpointed chunked_cross_entropy (skipped cleanly if liger-kernel is not installed).
+2. fla_gated_delta_rule with packed `cu_seqlens` document boundaries vs chunk_gated_delta_rule
+   (output + all 5 gradients, plus exact zero cross-document leak).
+3. Full compiled training step with packed `doc_ids`/`cu_seqlens`, dense-FFN MTP, and router
+   z-loss on both a small dense and a small MoE model.
+
 It says what it's doing before each step, so if the runtime dies the last line shows where.
 """
 
@@ -27,10 +38,11 @@ import time
 
 import torch
 
-from fishgpt.config import FishConfig, fish_s
+from fishgpt.config import FishConfig, fish_l, fish_m_moe, fish_s
 from fishgpt.generate import generate
 from fishgpt.kernels.gated_delta import chunk_gated_delta_rule, fla_available, fla_gated_delta_rule
-from fishgpt.model import FishGPT
+from fishgpt.model import (IGNORE, FishGPT, chunked_cross_entropy, cu_seqlens_from_doc_ids,
+                           doc_ids_from_eos, liger_available)
 from fishgpt.moe import SparseMoeBlock, experts_grouped, experts_loop, route
 from fishgpt.train.loop import autocast
 from fishgpt.train.optim import build_optimizers
@@ -41,38 +53,51 @@ COMPARISONS = [(2, 512, 4, 4), (2, 300, 4, 8), (1, 2048, 8, 8)]
 
 def main(args: list[str]) -> None:
     if not torch.cuda.is_available():
-        print("No CUDA GPU here. Switch the runtime to a T4 (or L4) GPU first.")
+        print("No CUDA GPU here. Switch the runtime to a T4 (or L4 / G4) GPU first.")
         return
-    if "8" in args:
-        run_check_8()
-        args = [a for a in args if a != "8"]
-        if not args:
-            return
-    which = [int(a) for a in args if a.isdigit()] or ([] if args else [1, 2, 3])
-    run_speed = not args or "speed" in args
-    name = torch.cuda.get_device_name(0)
-    major, minor = torch.cuda.get_device_capability(0)
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
-    print(f"GPU: {name} (compute capability {major}.{minor}), testing in {str(dtype).replace('torch.', '')}")
+    run_8 = "8" in args
+    run_9 = "9" in args
+    run_g4 = "g4" in args
+    rest = [a for a in args if a not in ("8", "9", "g4")]
+    if "7" in rest:
+        rest = [a for a in rest if a != "7"]
+        which = [1, 2, 3]
+        run_speed = True
+    else:
+        which = [int(a) for a in rest if a.isdigit()] or ([] if args else [1, 2, 3])
+        run_speed = (not args) or ("speed" in rest)
 
-    verdict = "PASS"
-    if not fla_available():
-        print("\nflash-linear-attention is not installed: run  !pip install -q fla-core==0.6.0")
-        verdict = "FALLBACK"
-    elif which:
-        try:
-            ok = compare_kernels(dtype, [COMPARISONS[i - 1] for i in which])
-            verdict = "PASS" if ok else "FAIL"
-        except Exception as e:  # installs but won't compile or run on this GPU
-            print(f"\nflash-linear-attention installed but failed to run here: {type(e).__name__}: {str(e)[:300]}")
+    if which or run_speed:
+        name = torch.cuda.get_device_name(0)
+        major, minor = torch.cuda.get_device_capability(0)
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+        print(f"GPU: {name} (compute capability {major}.{minor}), testing in {str(dtype).replace('torch.', '')}")
+
+        verdict = "PASS"
+        if not fla_available():
+            print("\nflash-linear-attention is not installed: run  !pip install -q fla-core==0.6.0")
             verdict = "FALLBACK"
-        if verdict == "PASS" and dtype == torch.float16:
-            verdict = "PARTIAL (fp16 only; training on an A100 uses bf16, so repeat on an L4)"
+        elif which:
+            try:
+                ok = compare_kernels(dtype, [COMPARISONS[i - 1] for i in which])
+                verdict = "PASS" if ok else "FAIL"
+            except Exception as e:  # installs but won't compile or run on this GPU
+                print(f"\nflash-linear-attention installed but failed to run here: {type(e).__name__}: {str(e)[:300]}")
+                verdict = "FALLBACK"
+            if verdict == "PASS" and dtype == torch.float16:
+                verdict = "PARTIAL (fp16 only; training on an A100 uses bf16, so repeat on an L4)"
 
-    if run_speed:
-        speed(dtype, use_fla=verdict.startswith(("PASS", "PARTIAL")))
-    if which:
-        print(f"\nCheck 7 result for comparisons {which}: {verdict}")
+        if run_speed:
+            speed(dtype, use_fla=verdict.startswith(("PASS", "PARTIAL")))
+        if which:
+            print(f"\nCheck 7 result for comparisons {which}: {verdict}")
+
+    if run_8:
+        run_check_8()
+    if run_9:
+        run_check_9()
+    if run_g4:
+        run_g4_speed()
 
 
 def run_check_8() -> None:
@@ -332,6 +357,223 @@ def time_steps(dtype, backend: str, batch: int) -> None:
         )
     finally:
         del model
+
+
+def run_check_9() -> None:
+    """Check 9: Phase A upgrades on CUDA (Liger CE, fla cu_seqlens isolation, dense MTP + z-loss)."""
+    name = torch.cuda.get_device_name(0)
+    major, minor = torch.cuda.get_device_capability(0)
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+    print(f"\nGPU: {name} (compute capability {major}.{minor}), check 9 in {str(dtype).replace('torch.', '')}")
+
+    ok = True
+    ok &= check_liger_ce(dtype)
+    ok &= check_fla_cu_seqlens(dtype)
+    ok &= check_phase_a_models("cuda")
+    print(f"\nCheck 9 result: {'PASS' if ok else 'FAIL'}")
+
+
+def check_liger_ce(dtype: torch.dtype) -> bool:
+    """Compare Liger fused linear CE vs checkpointed chunked_cross_entropy in `dtype` on CUDA."""
+    if not liger_available():
+        print("\nLiger fused linear CE: SKIP (liger-kernel not installed; run !pip install -q liger-kernel)")
+        return True
+    print("\nLiger fused linear cross-entropy vs chunked_cross_entropy:")
+    torch.manual_seed(0)
+    limit = 2e-2
+    ok = True
+    n_tok, dim, vocab = 2048, 1024, 49152
+    h_base = torch.randn(n_tok, dim, device="cuda", dtype=dtype) * 0.5
+    w_base = torch.randn(vocab, dim, device="cuda", dtype=torch.float32) * 0.02
+    targets_full = torch.randint(0, vocab, (n_tok,), device="cuda")
+    targets_masked = targets_full.clone()
+    targets_masked[torch.rand(n_tok, device="cuda") < 0.4] = IGNORE
+
+    def run_pair(targets, compiled: bool = False):
+        out = {}
+        for use_liger in (False, True):
+            h = h_base.clone().requires_grad_()
+            w = w_base.clone().requires_grad_()
+            fn = lambda hh, ww: chunked_cross_entropy(hh, ww, targets, chunk_tokens=1024, use_liger=use_liger)
+            if compiled:
+                fn = torch.compile(fn)
+            with torch.autocast("cuda", dtype=dtype):
+                loss = fn(h, w)
+            loss.backward()
+            out[use_liger] = (loss.detach().float(), h.grad.detach().float(), w.grad.detach().float())
+        return out[False], out[True]
+
+    for tag, targets, compiled in [
+        ("unmasked", targets_full, False),
+        ("masked (40% IGNORE)", targets_masked, False),
+        ("compiled + masked", targets_masked, True),
+    ]:
+        print(f"  ... {tag}", flush=True)
+        try:
+            ref, got = run_pair(targets, compiled=compiled)
+            for name, r, g in zip(["loss", "grad h", "grad weight"], ref, got):
+                rms, _ = errors(r, g)
+                good = math.isfinite(rms) and rms < limit
+                ok &= good
+                print(f"  {f'{tag}: {name}':<36} {rms:>10.1e}" + ("" if good else "   <-- too far"))
+        except Exception as e:
+            ok = False
+            print(f"  {tag:<36} {'failed':>10}   <-- {type(e).__name__}: {str(e)[:200]}")
+    return ok
+
+
+def check_fla_cu_seqlens(dtype: torch.dtype) -> bool:
+    """Verify fla_gated_delta_rule with cu_seqlens matches chunk_gated_delta_rule and has zero cross-doc leak."""
+    if not fla_available():
+        print("\nfla cu_seqlens boundary isolation: SKIP (fla-core not installed)")
+        return True
+    print("\nfla cu_seqlens boundary isolation vs chunk_gated_delta_rule:")
+    torch.manual_seed(0)
+    batch, time_, kh, vh, dim = 2, 512, 4, 8, 128
+    # Uneven segments across both rows (non-multiples of 64, matching real packed documents).
+    cu = torch.tensor([0, 113, 300, 512, 601, 888, 1024], dtype=torch.long, device="cuda")
+    q = torch.randn(batch, time_, kh, dim, device="cuda")
+    k = torch.randn(batch, time_, kh, dim, device="cuda")
+    v = torch.randn(batch, time_, vh, dim, device="cuda")
+    g = -torch.rand(batch, time_, vh, device="cuda") * 3
+    beta = torch.rand(batch, time_, vh, device="cuda")
+    inputs = [x if i == 3 else x.to(dtype).float() for i, x in enumerate((q, k, v, g, beta))]
+    grad_out = torch.randn_like(v).to(dtype).float()
+
+    def run_packed(fn, run_dtype):
+        leaves = [x.to(torch.float32 if i == 3 else run_dtype).clone().requires_grad_() for i, x in enumerate(inputs)]
+        out, _ = fn(*leaves, cu_seqlens=cu)
+        out.backward(grad_out.to(out.dtype))
+        return [out.detach().float()] + [x.grad.detach().float() for x in leaves]
+
+    ok = True
+    rms_limit = 3e-2 if dtype == torch.bfloat16 else 1e-2
+    try:
+        print("  ... comparing chunked fp32 vs fla fp32 and fla low-precision", flush=True)
+        ref = run_packed(chunk_gated_delta_rule, torch.float32)
+        fla32 = run_packed(fla_gated_delta_rule, torch.float32)
+        fla_low = run_packed(fla_gated_delta_rule, dtype)
+        for name, r, a, b in zip(["output", "grad q", "grad k", "grad v", "grad g", "grad beta"], ref, fla32, fla_low):
+            rms32, _ = errors(r, a)
+            rms_low, worst_low = errors(r, b)
+            good = rms32 < 5e-3 and rms_low < rms_limit
+            ok &= good
+            print(f"  {name:<26} fp32 {rms32:>8.1e}   low {rms_low:>8.1e} / {worst_low:.1e}"
+                  + ("" if good else "   <-- too far"))
+
+        # Exact zero-leak check: perturb segment 0 [0:113], segment 1 [113:300] must not budge at all.
+        print("  ... checking zero cross-document leak", flush=True)
+        with torch.no_grad():
+            leaves_a = [x.to(torch.float32 if i == 3 else dtype).clone() for i, x in enumerate(inputs)]
+            leaves_b = [x.clone() for x in leaves_a]
+            for x in leaves_b:
+                x[0, :113] = x[0, :113] * -1.7 + 0.5
+            out_a, _ = fla_gated_delta_rule(*leaves_a, cu_seqlens=cu)
+            out_b, _ = fla_gated_delta_rule(*leaves_b, cu_seqlens=cu)
+            leak = (out_a[0, 113:300] - out_b[0, 113:300]).abs().max().item()
+        good = leak == 0.0
+        ok &= good
+        print(f"  {'cross-doc leak (max abs)':<26} {leak:>13.1e}" + ("" if good else "   <-- leaked!"))
+    except Exception as e:
+        ok = False
+        print(f"  fla cu_seqlens failed: {type(e).__name__}: {str(e)[:250]}")
+    return ok
+
+
+def check_phase_a_models(device: str) -> bool:
+    """Compiled loss + backward + step with doc_ids/cu_seqlens, dense MTP, and router z-loss."""
+    dev = torch.device(device)
+    print("\nPhase A compiled model step (packed doc_ids + dense MTP + router z-loss):")
+    ok = True
+    configs = [
+        ("dense + doc_ids + MTP", FishConfig(
+            vocab_size=1024, hidden_size=128, num_layers=4, full_attention_interval=4, intermediate_size=384,
+            num_attention_heads=2, num_key_value_heads=1, head_dim=64, linear_num_key_heads=2,
+            linear_num_value_heads=2, linear_key_head_dim=64, linear_value_head_dim=64,
+            delta_backend="auto" if dev.type == "cuda" else "chunked", mtp_num_layers=1, rope_theta=100_000.0,
+        )),
+        ("moe + dense MTP + z-loss", FishConfig(
+            vocab_size=1024, hidden_size=128, num_layers=4, full_attention_interval=4, intermediate_size=384,
+            num_attention_heads=2, num_key_value_heads=1, head_dim=64, linear_num_key_heads=2,
+            linear_num_value_heads=2, linear_key_head_dim=64, linear_value_head_dim=64,
+            delta_backend="auto" if dev.type == "cuda" else "chunked", mtp_num_layers=1, rope_theta=100_000.0,
+            num_experts=16, num_experts_per_tok=4, moe_intermediate_size=64,
+            shared_expert_intermediate_size=64, router_z_loss_coef=1e-4,
+        )),
+    ]
+    for label, cfg in configs:
+        print(f"  ... {label}", flush=True)
+        try:
+            torch.manual_seed(0)
+            model = FishGPT(cfg).to(dev).train()
+            if cfg.num_experts > 0:
+                assert not model.mtp.layers[0].is_moe, "MTP layer should be dense SwiGLU"
+            ids = torch.randint(1, cfg.vocab_size, (2, 128), device=dev)
+            ids[0, 45] = 0
+            ids[1, 80] = 0
+            doc_ids = doc_ids_from_eos(ids, eos_id=0)
+            cu = cu_seqlens_from_doc_ids(doc_ids.cpu()).to(dev)
+            loss_fn = torch.compile(model.loss, backend="inductor" if dev.type == "cuda" else "eager")
+            with autocast(dev):
+                loss, parts = loss_fn(ids, mtp_weight=0.3, doc_ids=doc_ids, cu_seqlens=cu)
+            loss.backward()
+            optimizers = build_optimizers(model, lr=2e-3, weight_decay=0.1)
+            for opt in optimizers:
+                opt.step()
+            finite = math.isfinite(loss.item()) and "mtp" in parts and (cfg.num_experts == 0 or "z_loss" in parts)
+            ok &= finite
+            z_str = f", z_loss {parts['z_loss'].item():.2f}" if "z_loss" in parts else ""
+            print(f"  {label:<28} loss {loss.item():.2f}, mtp {parts['mtp'].item():.2f}{z_str}"
+                  + ("" if finite else "   <-- unexpected"))
+        except Exception as e:
+            ok = False
+            print(f"  {label:<28} failed   <-- {type(e).__name__}: {str(e)[:200]}")
+    return ok
+
+
+def run_g4_speed() -> None:
+    """Measure compiled bf16 training throughput and peak VRAM for fish_l and fish_m_moe at seq_len=2048."""
+    name = torch.cuda.get_device_name(0)
+    major, minor = torch.cuda.get_device_capability(0)
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+    print(f"\nG4 throughput probe on {name} (compute capability {major}.{minor}), seq_len=2048, "
+          f"MTP=0.3, isolate_docs=True, liger={liger_available()}, fla={fla_available()}:")
+    probes = [
+        ("fish_l", fish_l(rope_theta=100_000.0), (8, 16)),
+        ("fish_m_moe", fish_m_moe(rope_theta=100_000.0, router_z_loss_coef=1e-4), (8, 16)),
+    ]
+    for label, cfg, batches in probes:
+        for mb in batches:
+            print(f"  ... timing {label} at micro_batch={mb}", flush=True)
+            model = None
+            try:
+                torch.manual_seed(0)
+                model = FishGPT(cfg).cuda().train()
+                loss_fn = torch.compile(model.loss)
+                ids = torch.randint(1, cfg.vocab_size, (mb, 2048), device="cuda")
+                ids[:, 1024] = 0
+                doc_ids = doc_ids_from_eos(ids, eos_id=0)
+                cu = cu_seqlens_from_doc_ids(doc_ids.cpu()).cuda()
+                torch.cuda.reset_peak_memory_stats()
+                for step in range(13):
+                    if step == 3:
+                        torch.cuda.synchronize()
+                        start = time.perf_counter()
+                    with torch.autocast("cuda", dtype=dtype):
+                        loss, _ = loss_fn(ids, mtp_weight=0.3, doc_ids=doc_ids, cu_seqlens=cu)
+                    loss.backward()
+                    model.zero_grad(set_to_none=True)
+                torch.cuda.synchronize()
+                per_step = (time.perf_counter() - start) / 10
+                mem_gb = torch.cuda.max_memory_allocated() / 1e9
+                print(f"  {label:<12} mb={mb:<2}: {mb * 2048 / per_step:>9,.0f} tokens/s"
+                      f"   ({per_step * 1000:.0f} ms/step, peak VRAM {mem_gb:.1f} GB)")
+            except torch.OutOfMemoryError:
+                print(f"  {label:<12} mb={mb:<2}: out of GPU memory")
+            finally:
+                del model
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
 
 
 if __name__ == "__main__":

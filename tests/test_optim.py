@@ -8,7 +8,7 @@ import torch
 from fishgpt.config import FishConfig
 from fishgpt.model import FishGPT
 from fishgpt.train.batched_muon import BatchedMuon
-from fishgpt.train.optim import build_optimizers, build_schedulers, split_parameters, wsd
+from fishgpt.train.optim import build_optimizers, build_schedulers, lr_multiplier, split_parameters, wsd
 
 LR, WD = 0.01, 0.1
 
@@ -162,6 +162,27 @@ def test_schedulers_move_both_optimizers_once_per_optimizer_step():
     assert all(g["lr"] == 0.0 for opt in optimizers for g in opt.param_groups)
 
 
+def test_lr_schedules_constant_and_decay():
+    # constant: linear warmup then stays at 1.0 across the plateau (Stage 1 of 2-stage WSD)
+    const = [lr_multiplier(s, total_steps=10, warmup_steps=3, decay_steps=2, schedule="constant") for s in range(11)]
+    assert const[:3] == pytest.approx([1 / 3, 2 / 3, 1.0])
+    assert const[3:] == pytest.approx([1.0] * 8)
+
+    # decay: optional short warmup then linear decay to 0.0 (Stage 2 annealing)
+    dec = [lr_multiplier(s, total_steps=10, warmup_steps=2, decay_steps=2, schedule="decay") for s in range(11)]
+    assert dec[:2] == pytest.approx([0.5, 1.0])
+    assert dec[2] == pytest.approx(1.0)
+    assert dec[6] == pytest.approx(0.5)
+    assert dec[10] == pytest.approx(0.0)
+
+    # decay with 0 warmup starts straight at 1.0 and ends at 0.0
+    dec0 = [lr_multiplier(s, total_steps=4, warmup_steps=0, decay_steps=1, schedule="decay") for s in range(5)]
+    assert dec0 == pytest.approx([1.0, 0.75, 0.5, 0.25, 0.0])
+
+    with pytest.raises(ValueError, match="schedule"):
+        lr_multiplier(0, 10, 2, 2, schedule="cosine")
+
+
 # ---- BatchedMuon and the MoE split (Task 3) ------------------------------------------------
 
 def moe_model(**overrides):
@@ -245,12 +266,13 @@ def test_moe_parameters_go_to_the_right_optimizers():
     groups = split_parameters(model)
     names = {id(p): n for n, p in model.named_parameters()}
     in_group = {k: {names[id(p)] for p in v} for k, v in groups.items()}
-    layers = [f"layers.{i}" for i in range(4)] + ["mtp.layers.0"]  # the MTP head's layer is an MoE layer too
+    layers = [f"layers.{i}" for i in range(4)]  # MTP uses a dense SwiGLU, never MoE experts
     assert in_group["muon_batched"] == {f"{l}.mlp.experts.{w}" for l in layers for w in ("gate_up_proj", "down_proj")}
     assert {f"{l}.mlp.gate.weight" for l in layers} <= in_group["adamw_decay"]
     assert {f"{l}.mlp.shared_expert_gate.weight" for l in layers} <= in_group["adamw_decay"]
     assert {f"{l}.mlp.shared_expert.{w}.weight" for l in layers
             for w in ("gate_proj", "up_proj", "down_proj")} <= in_group["muon"]
+    assert {f"mtp.layers.0.mlp.{w}.weight" for w in ("gate_proj", "up_proj", "down_proj")} <= in_group["muon"]
     everything = [n for v in in_group.values() for n in v]
     assert sorted(everything) == sorted(names.values())  # each parameter exactly once
 
@@ -279,3 +301,24 @@ def test_schedulers_work_with_three_optimizers():
         for s in schedulers:
             s.step()
     assert all(g["lr"] == 0.0 for opt in optimizers for g in opt.param_groups)
+
+
+def test_lr_schedules_constant_and_decay():
+    # constant: linear warmup then stays at 1.0 across the plateau (Stage 1 of 2-stage WSD)
+    const = [lr_multiplier(s, total_steps=10, warmup_steps=3, decay_steps=2, schedule="constant") for s in range(11)]
+    assert const[:3] == pytest.approx([1 / 3, 2 / 3, 1.0])
+    assert const[3:] == pytest.approx([1.0] * 8)
+
+    # decay: optional short warmup then linear decay to 0.0 (Stage 2 annealing)
+    dec = [lr_multiplier(s, total_steps=10, warmup_steps=2, decay_steps=2, schedule="decay") for s in range(11)]
+    assert dec[:2] == pytest.approx([0.5, 1.0])
+    assert dec[2] == pytest.approx(1.0)
+    assert dec[6] == pytest.approx(0.5)
+    assert dec[10] == pytest.approx(0.0)
+
+    # decay with 0 warmup starts straight at 1.0 and ends at 0.0
+    dec0 = [lr_multiplier(s, total_steps=4, warmup_steps=0, decay_steps=1, schedule="decay") for s in range(5)]
+    assert dec0 == pytest.approx([1.0, 0.75, 0.5, 0.25, 0.0])
+
+    with pytest.raises(ValueError, match="schedule"):
+        lr_multiplier(0, 10, 2, 2, schedule="cosine")

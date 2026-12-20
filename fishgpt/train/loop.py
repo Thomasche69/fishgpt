@@ -27,6 +27,7 @@ from typing import Callable
 import torch
 
 from ..config import saved_config
+from ..model import cu_seqlens_from_doc_ids
 from .checkpoint import Checkpoints
 from .optim import build_optimizers, build_schedulers, split_parameters
 from .plot import plot_run
@@ -43,9 +44,12 @@ class TrainConfig:
     lr: float = 2e-3                 # shared by Muon and AdamW (Muon's updates are scaled to match AdamW's)
     weight_decay: float = 0.1
     warmup_steps: int = 200
-    decay_fraction: float = 0.2      # the last 20% of steps decay the learning rate to 0
+    decay_fraction: float = 0.2      # for lr_schedule="wsd", the last 20% of steps decay LR linearly to 0
+    lr_schedule: str = "wsd"         # "wsd", "constant" (Stage 1 plateau), or "decay" (Stage 2 annealing)
     grad_clip: float = 1.0
-    mtp_weight: float = 0.0          # > 0 also trains the multi-token-prediction head (costs ~15% more)
+    mtp_weight: float = 0.0          # > 0 also trains the dense-FFN multi-token-prediction head (costs ~15% more)
+    isolate_docs: bool = False       # reset RoPE, attention, conv1d and DeltaNet state across packed boundaries
+    prefetch_shards: int | None = None  # None: upfront for <=20 shards, sliding window of 3 for larger corpora; 0 = upfront
     eval_every: int = 250            # steps
     eval_batches: int = 32           # micro-batches of held-out data per evaluation
     log_every: int = 10              # steps
@@ -58,6 +62,8 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.stage not in ("pretrain", "chat"):
             raise ValueError(f"stage must be pretrain or chat, not {self.stage!r}")
+        if self.lr_schedule not in ("wsd", "constant", "decay"):
+            raise ValueError(f"lr_schedule must be wsd, constant or decay, not {self.lr_schedule!r}")
         if self.batch_tokens % (self.micro_batch * self.seq_len):
             raise ValueError(f"batch_tokens {self.batch_tokens:,} isn't a whole number of micro-batches "
                              f"of {self.micro_batch} x {self.seq_len} tokens")
@@ -65,6 +71,8 @@ class TrainConfig:
             raise ValueError("epochs must be > 0 and decay_fraction in (0, 1]")
         if self.tokens is not None and self.tokens < self.batch_tokens:
             raise ValueError(f"tokens {self.tokens:,} is under one step of {self.batch_tokens:,} tokens")
+        if self.prefetch_shards is not None and self.prefetch_shards < 0:
+            raise ValueError(f"prefetch_shards ({self.prefetch_shards}) can't be negative")
 
     @property
     def accumulation(self) -> int:
@@ -73,7 +81,8 @@ class TrainConfig:
 
 # Settings that change what the run computes: a resumed run must use the same ones.
 FIXED = ("stage", "seq_len", "micro_batch", "batch_tokens", "epochs", "tokens", "lr", "weight_decay", "warmup_steps",
-         "decay_fraction", "grad_clip", "mtp_weight", "seed")
+         "decay_fraction", "lr_schedule", "grad_clip", "mtp_weight", "isolate_docs", "seed")
+FIXED_DEFAULTS = {"lr_schedule": "wsd", "isolate_docs": False}
 
 
 def wants_compile(cfg: TrainConfig, device: torch.device) -> bool:
@@ -84,36 +93,52 @@ def autocast(device: torch.device):
     return torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
 
 
-def n_targets(ids: torch.Tensor, mask: torch.Tensor | None) -> int:
+def _unpack_batch(batch) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    if len(batch) == 3:
+        return batch[0], batch[1], batch[2]
+    return batch[0], batch[1], None
+
+
+def n_targets(ids: torch.Tensor, mask: torch.Tensor | None, doc_ids: torch.Tensor | None = None) -> int:
     """How many tokens a batch's next-token loss is averaged over."""
-    return ids[:, 1:].numel() if mask is None else int(mask[:, 1:].sum())
+    keep = torch.ones_like(ids[:, 1:], dtype=torch.bool) if mask is None else mask[:, 1:].bool()
+    if doc_ids is not None:
+        keep = keep & (doc_ids[:, 1:] == doc_ids[:, :-1])
+    return int(keep.sum())
 
 
 def accumulate_gradients(model, batches, mtp_weight: float, device: torch.device,
                          loss_fn=None) -> tuple[torch.Tensor, int, dict]:
     """Forward and backward over the micro-batches of one step, each weighted by its share of
     the step's target tokens. Returns the step's mean next-token loss, its token count, and for an
-    MoE model {"balance": the token-weighted mean balancing loss, "expert_counts": (layers, experts)
-    token copies summed over the step} (an empty dict for a dense one). Nothing here waits for the
-    GPU: the MoE numbers stay tensors until a log line needs them.
-    (The MTP loss uses the same weights: exact without a mask, close with one.)"""
+    MoE model {"balance": ..., "expert_counts": ..., optional "z_loss": ...}."""
     loss_fn = loss_fn or model.loss
-    counts = [n_targets(ids, mask) for ids, mask in batches]
+    unpacked = [_unpack_batch(b) for b in batches]
+    counts = [n_targets(ids, mask, doc_ids) for ids, mask, doc_ids in unpacked]
     total = max(sum(counts), 1)
     main = torch.zeros((), device=device)
     moe: dict = {}
-    for (ids, mask), n in zip(batches, counts):
+    for (ids, mask, doc_ids), n in zip(unpacked, counts):
+        if n == 0:
+            continue
+        cu = cu_seqlens_from_doc_ids(doc_ids) if doc_ids is not None else None
         ids = ids.to(device, non_blocking=True)
         mask = None if mask is None else mask.to(device, non_blocking=True)
+        doc_dev = None if doc_ids is None else doc_ids.to(device, non_blocking=True)
+        cu_dev = None if cu is None else cu.to(device, non_blocking=True)
+        extra = {"doc_ids": doc_dev, "cu_seqlens": cu_dev} if doc_dev is not None else {}
         with autocast(device):
-            loss, parts = loss_fn(ids, mtp_weight=mtp_weight, loss_mask=mask)
+            loss, parts = loss_fn(ids, mtp_weight=mtp_weight, loss_mask=mask, **extra)
         (loss * (n / total)).backward()
         main = main + parts["main"].float() * (n / total)
         if "balance" in parts:
             balance = parts["balance"].float() * (n / total)
-            moe["balance"] = moe["balance"] + balance if moe else balance
+            moe["balance"] = moe["balance"] + balance if "balance" in moe else balance
             moe["expert_counts"] = moe["expert_counts"] + parts["expert_counts"] if "expert_counts" in moe \
                 else parts["expert_counts"]
+        if "z_loss" in parts:
+            z = parts["z_loss"].float() * (n / total)
+            moe["z_loss"] = moe["z_loss"] + z if "z_loss" in moe else z
     return main, total, moe
 
 
@@ -131,10 +156,15 @@ def evaluate(model, batches, device: torch.device) -> float:
     """Mean next-token loss over held-out batches (marked tokens only, for chat)."""
     model.eval()
     total, count = 0.0, 0
-    for ids, mask in batches:
-        n = n_targets(ids, mask)
+    for batch in batches:
+        ids, mask, doc_ids = _unpack_batch(batch)
+        n = n_targets(ids, mask, doc_ids)
+        if n == 0:
+            continue
+        cu = cu_seqlens_from_doc_ids(doc_ids) if doc_ids is not None else None
+        extra = {"doc_ids": doc_ids.to(device), "cu_seqlens": cu.to(device)} if doc_ids is not None else {}
         with autocast(device):
-            _, parts = model.loss(ids.to(device), loss_mask=None if mask is None else mask.to(device))
+            _, parts = model.loss(ids.to(device), loss_mask=None if mask is None else mask.to(device), **extra)
         total, count = total + parts["main"].item() * n, count + n
     model.train()
     return total / max(count, 1)
@@ -177,11 +207,16 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
         what = f"{cfg.tokens:,} tokens" if cfg.tokens is not None else f"{cfg.epochs} epochs of {stream.tokens_per_epoch:,} tokens"
         raise ValueError(f"{what} is under 2 steps of {cfg.batch_tokens:,}")
     decay_steps = max(1, round(cfg.decay_fraction * total_steps))
-    warmup_steps = min(cfg.warmup_steps, total_steps - decay_steps)
+    if cfg.lr_schedule == "constant":
+        warmup_steps = min(cfg.warmup_steps, total_steps)
+    elif cfg.lr_schedule == "decay":
+        warmup_steps = min(cfg.warmup_steps, total_steps - 1)
+    else:
+        warmup_steps = min(cfg.warmup_steps, total_steps - decay_steps)
 
     model.to(device).train()
     optimizers = build_optimizers(model, cfg.lr, cfg.weight_decay)
-    schedulers = build_schedulers(optimizers, total_steps, warmup_steps, decay_steps)
+    schedulers = build_schedulers(optimizers, total_steps, warmup_steps, decay_steps, schedule=cfg.lr_schedule)
     step, tokens, elapsed_before, resumed_at = 0, 0, 0.0, None
 
     state = checkpoints.load_latest()
@@ -202,8 +237,11 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
             log(f"  note: the code has changed since that checkpoint ({state.get('git_commit')} -> {_git_commit()})")
     else:
         groups = split_parameters(model)
+        sched_desc = (f"warmup {warmup_steps}, constant plateau" if cfg.lr_schedule == "constant" else
+                      f"warmup {warmup_steps}, linear decay to 0" if cfg.lr_schedule == "decay" else
+                      f"warmup {warmup_steps}, decay over the last {decay_steps}")
         log(f"starting: {total_steps:,} steps of {cfg.batch_tokens:,} tokens ({cfg.accumulation} x "
-            f"{cfg.micro_batch} x {cfg.seq_len}), warmup {warmup_steps}, decay over the last {decay_steps}; "
+            f"{cfg.micro_batch} x {cfg.seq_len}), {sched_desc}; "
             f"Muon {sum(p.numel() for p in groups['muon']) / 1e6:.1f}M parameters, AdamW "
             f"{sum(p.numel() for g in ('adamw_decay', 'adamw_no_decay') for p in groups[g]) / 1e6:.1f}M"
             + (f", BatchedMuon {sum(p.numel() for p in groups['muon_batched']) / 1e6:.1f}M"
@@ -306,6 +344,8 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
                     entry["memory_gb"] = torch.cuda.max_memory_allocated(device) / 1e9
                 if moe:
                     entry["balance_loss"] = float(moe["balance"])
+                    if "z_loss" in moe:
+                        entry["z_loss"] = float(moe["z_loss"])
                     shares = expert_shares(window_counts)
                     if shares is not None:
                         entry["expert_min_share"], entry["expert_max_share"] = shares
@@ -335,8 +375,8 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
 
 def _check_same(cfg: TrainConfig, model, state: dict) -> None:
     saved = state["train_config"]
-    changed = [f"{name} ({saved.get(name)!r} -> {getattr(cfg, name)!r})"
-               for name in FIXED if saved.get(name) != getattr(cfg, name)]
+    changed = [f"{name} ({saved.get(name, FIXED_DEFAULTS.get(name))!r} -> {getattr(cfg, name)!r})"
+               for name in FIXED if saved.get(name, FIXED_DEFAULTS.get(name)) != getattr(cfg, name)]
     if saved_config(state["model_config"]) != asdict(model.config):
         changed.append("the model's size or shape")
     if changed:

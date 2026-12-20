@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from fishgpt.cache import FishCache
-from fishgpt.config import FishConfig, fish_m, fish_s, qwen35_08b
+from fishgpt.config import FishConfig, fish_l, fish_m, fish_s, qwen35_08b
 from fishgpt.generate import generate
 from fishgpt.model import FishGPT, describe
 
@@ -61,12 +61,13 @@ def test_cache_test_would_notice_a_broken_memory():
 
 def test_preset_sizes():
     sizes = {}
-    for name, make in [("qwen35_08b", qwen35_08b), ("fish_s", fish_s), ("fish_m", fish_m)]:
+    for name, make in [("qwen35_08b", qwen35_08b), ("fish_s", fish_s), ("fish_m", fish_m), ("fish_l", fish_l)]:
         with torch.device("meta"):
             model = FishGPT(make())
         sizes[name] = model.num_params(include_mtp=False)
         print(f"\n  {name:<11} {describe(model)}")
     assert round(sizes["qwen35_08b"] / 1e5) == 7524  # 752.4M, the checkpoint's language model
+    assert round(sizes["fish_l"] / 1e5) == 4654  # 465.4M (1024 width, 20 layers, 49,152 vocab)
 
 
 def test_depthwise_conv_matches_pytorch():

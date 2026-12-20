@@ -15,10 +15,10 @@ from fishgpt.config import PRESETS, FishConfig, fish_m_moe, fish_s, fish_s_moe, 
 from fishgpt.layers import SwiGLU
 from fishgpt.model import FishGPT, describe
 from fishgpt.moe import (SparseMoeBlock, balance_loss, experts_grouped, experts_loop, reference_grouped_mm,
-                         route, use_grouped)
+                         route, router_z_loss, use_grouped)
 
 MOE_FIELDS = ("num_experts", "num_experts_per_tok", "moe_intermediate_size",
-              "shared_expert_intermediate_size", "router_aux_loss_coef")
+              "shared_expert_intermediate_size", "router_aux_loss_coef", "router_z_loss_coef")
 
 
 def test_moe_fields_default_to_dense():
@@ -36,7 +36,8 @@ def test_moe_presets():
 
 @pytest.mark.parametrize("bad", [dict(num_experts=4, num_experts_per_tok=5, moe_intermediate_size=8),
                                  dict(num_experts=4, moe_intermediate_size=0),
-                                 dict(num_experts=-1)])
+                                 dict(num_experts=-1),
+                                 dict(router_z_loss_coef=-1e-4)])
 def test_bad_moe_settings_are_refused(bad):
     with pytest.raises(ValueError):
         fish_s(**bad)
@@ -324,8 +325,24 @@ def test_moe_model_loss_reports_balance_and_expert_counts():
     assert counts.dtype == torch.int64 and not counts.requires_grad
     assert parts["balance"].ndim == 0 and not parts["balance"].requires_grad
     assert torch.allclose(total, parts["main"] + cfg.router_aux_loss_coef * parts["balance"])
-    _, with_mtp = model.loss(ids, mtp_weight=0.3)  # the MTP head's MoE layer isn't counted
+    _, with_mtp = model.loss(ids, mtp_weight=0.3)  # MTP layer is dense SwiGLU, never MoE
     assert with_mtp["expert_counts"].shape == (L, E)
+    assert not model.mtp.layers[0].is_moe and isinstance(model.mtp.layers[0].mlp, SwiGLU)
+
+
+def test_router_z_loss_matches_logsumexp_squared_and_joins_loss():
+    logits = [torch.tensor([[1.0, 2.0, -1.0], [0.5, -0.5, 0.0]]), torch.tensor([[3.0, 0.0, 0.0], [0.0, 0.0, 0.0]])]
+    expected = sum(torch.logsumexp(l.float(), dim=-1).square().mean() for l in logits) / 2
+    assert torch.allclose(router_z_loss(logits), expected)
+
+    model = lively_moe_model(router_z_loss_coef=1e-3)
+    ids = torch.randint(0, 97, (2, 16), generator=torch.Generator().manual_seed(3))
+    total, parts = model.loss(ids)
+    assert "z_loss" in parts and parts["z_loss"] > 0 and not parts["z_loss"].requires_grad
+    assert torch.allclose(
+        total,
+        parts["main"] + model.config.router_aux_loss_coef * parts["balance"] + 1e-3 * parts["z_loss"],
+    )
 
 
 def test_preset_parameter_counts():

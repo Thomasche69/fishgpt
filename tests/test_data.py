@@ -16,7 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from fishgpt.config import fish_m, fish_s, qwen35_08b
+from fishgpt.config import fish_l, fish_m, fish_s, qwen35_08b
 from fishgpt.data.chat import BadConversation, build_chat, fetch_chat_file, render
 from fishgpt.data import hub
 from fishgpt.data.hub import HubError, HubStore, LocalStore, redact
@@ -68,7 +68,7 @@ def test_text_round_trips_and_markers_stay_text():
 
 
 def test_presets_use_the_smollm_vocabulary():
-    assert fish_s().vocab_size == fish_m().vocab_size == 49152
+    assert fish_s().vocab_size == fish_m().vocab_size == fish_l().vocab_size == 49152
     assert qwen35_08b().vocab_size == 248320
 
 

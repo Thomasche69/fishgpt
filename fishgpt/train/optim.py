@@ -101,9 +101,35 @@ def wsd(step: int, total_steps: int, warmup_steps: int, decay_steps: int) -> flo
     return 1.0
 
 
-def build_schedulers(optimizers: list[torch.optim.Optimizer], total_steps: int, warmup_steps: int,
-                     decay_steps: int) -> list[torch.optim.lr_scheduler.LambdaLR]:
+def lr_multiplier(step: int, total_steps: int, warmup_steps: int, decay_steps: int, schedule: str = "wsd") -> float:
+    """Learning-rate multiplier for `wsd` (warmup-stable-decay), `constant` (Stage 1 warmup + flat
+    plateau), or `decay` (Stage 2 annealing: optional short warmup then linear decay to 0)."""
+    if schedule == "wsd":
+        return wsd(step, total_steps, warmup_steps, decay_steps)
+    if schedule == "constant":
+        if warmup_steps < 0 or warmup_steps > total_steps:
+            raise ValueError(f"warmup {warmup_steps} doesn't fit in {total_steps} steps")
+        return (step + 1) / warmup_steps if warmup_steps > 0 and step < warmup_steps else 1.0
+    if schedule == "decay":
+        if warmup_steps < 0 or warmup_steps >= total_steps:
+            raise ValueError(f"warmup {warmup_steps} leaves no decay steps in {total_steps} steps")
+        if warmup_steps > 0 and step < warmup_steps:
+            return (step + 1) / warmup_steps
+        rem = total_steps - warmup_steps
+        return max(0.0, (total_steps - step) / rem)
+    raise ValueError(f"unknown lr_schedule {schedule!r}: expected wsd, constant or decay")
+
+
+def build_schedulers(
+    optimizers: list[torch.optim.Optimizer],
+    total_steps: int,
+    warmup_steps: int,
+    decay_steps: int,
+    schedule: str = "wsd",
+) -> list[torch.optim.lr_scheduler.LambdaLR]:
     """One scheduler per optimizer. Call each one's step() once after every optimizer step."""
-    wsd(0, total_steps, warmup_steps, decay_steps)  # check the lengths now, not at the first step
-    return [torch.optim.lr_scheduler.LambdaLR(opt, lambda step: wsd(step, total_steps, warmup_steps, decay_steps))
-            for opt in optimizers]
+    lr_multiplier(0, total_steps, warmup_steps, decay_steps, schedule)  # validate now, not at step 0
+    return [
+        torch.optim.lr_scheduler.LambdaLR(opt, lambda step: lr_multiplier(step, total_steps, warmup_steps, decay_steps, schedule))
+        for opt in optimizers
+    ]

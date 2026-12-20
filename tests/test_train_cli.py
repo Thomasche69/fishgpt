@@ -12,7 +12,7 @@ from fishgpt.data.chat import render
 from fishgpt.data.hub import LocalStore
 from fishgpt.train.loop import TrainConfig
 from test_data import fake_dataset  # noqa: F401  (a pytest fixture)
-from train import main, prompt_ids
+from train import main, parse, prompt_ids
 
 TINY = dict(vocab_size=49152, hidden_size=32, num_layers=4, intermediate_size=64, num_attention_heads=2,
             num_key_value_heads=1, head_dim=16, linear_num_key_heads=2, linear_num_value_heads=2,
@@ -107,6 +107,10 @@ def test_chat_prompts_match_the_training_format():
     assert prompt_ids("chat", "Hi there") == rendered.ids[:reply_starts].tolist()
 
 
+def test_cli_accepts_fish_l():
+    assert parse(["pretrain", "--model", "fish_l"]).model == "fish_l"
+
+
 def test_missing_settings_are_explained(monkeypatch, capsys):
     monkeypatch.delenv("FISHGPT_DATA_REPO", raising=False)
     assert main(["pretrain"]) == 2
@@ -187,24 +191,18 @@ def test_a_tokens_run_ends_with_an_eval_at_exactly_those_tokens(tmp_path, fake_d
     assert (last["step"], last["tokens"]) == (5, 640)
 
 
-def test_an_moe_model_refuses_mtp(tmp_path, fake_dataset, capsys, monkeypatch):  # noqa: F811
-    """MTP stays off for MoE (a non-goal of the MoE design): --mtp-weight would quietly build a
-    64-expert MTP layer that no balancing loss covers. Refused before anything is built or written."""
-    import train
-
-    def built(*args, **kwargs):
-        raise AssertionError("the model was built")
-
-    monkeypatch.setattr(train, "FishGPT", built)
-    for model, config in ((["--model", "fish_s_moe"], None), ([], FishConfig(**MOE))):
-        out = tmp_path / "run"
-        args = ["pretrain", "--out", str(out), "--tokens", "640", "--mtp-weight", "0.3", "--no-samples", *SMALL_RUN, *model]
-        assert main(args, store=fake_dataset, work=tmp_path / "w", model_config=config) == 2
-        printed = capsys.readouterr().out
-        assert printed.startswith("Stopped:") and "--mtp-weight" in printed
-        assert not out.exists()
-
-    monkeypatch.undo()  # a dense model still trains its MTP head
-    args = ["pretrain", "--out", str(tmp_path / "dense"), "--tokens", "640", "--mtp-weight", "0.3", "--no-samples",
-            *SMALL_RUN, "--stop-at-step", "1"]
-    assert main(args, store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**TINY)) == 0
+def test_an_moe_model_trains_dense_mtp_and_z_loss(tmp_path, fake_dataset):  # noqa: F811
+    """MTP uses a dense SwiGLU even on MoE models (DeepSeek-V3 style), so MoE trains cleanly with
+    --mtp-weight > 0 and optional --router-z-loss-coef without adding unbalanced MTP experts."""
+    out = tmp_path / "moe-mtp"
+    args = ["pretrain", "--out", str(out), "--tokens", "640", "--mtp-weight", "0.3",
+            "--router-z-loss-coef", "1e-4", "--no-samples", *SMALL_RUN, "--log-every", "1"]
+    assert main(args, store=fake_dataset, work=tmp_path / "w", model_config=FishConfig(**MOE)) == 0
+    trains = [e for e in entries(out) if "loss" in e]
+    assert len(trains) == 5
+    for e in trains:
+        assert e["balance_loss"] > 0 and e["z_loss"] >= 0
+    saved = torch.load(out / "final.pt", weights_only=True)
+    assert saved["model_config"]["router_z_loss_coef"] == pytest.approx(1e-4)
+    assert "mtp.layers.0.mlp.gate_proj.weight" in saved["model"]
+    assert "mtp.layers.0.mlp.experts.gate_up_proj" not in saved["model"]

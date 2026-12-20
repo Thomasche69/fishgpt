@@ -22,7 +22,7 @@ The design and what the build found are in
 
 ```python
 from fishgpt import FishGPT, fish_s, describe
-model = FishGPT(fish_s())   # 87.5M parameters; fish_m() is 225.4M; qwen35_08b() is Qwen's exact shape
+model = FishGPT(fish_s())   # 87.5M parameters; fish_m() is 225.4M; fish_l() is 465.4M; qwen35_08b() is Qwen's exact shape
 print(describe(model))
 ```
 

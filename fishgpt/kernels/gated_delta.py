@@ -48,8 +48,19 @@ def _prepare(q, k, v, g, beta, use_qk_l2norm, scale):
 
 
 def recurrent_gated_delta_rule(
-    q, k, v, g, beta, initial_state=None, output_final_state=False, use_qk_l2norm=True, scale=None
+    q, k, v, g, beta, initial_state=None, output_final_state=False, use_qk_l2norm=True, scale=None, cu_seqlens=None
 ):
+    if cu_seqlens is not None:
+        if initial_state is not None or output_final_state:
+            raise ValueError("cu_seqlens does not support initial_state/output_final_state")
+        batch, time = q.shape[:2]
+        flat = [x.reshape(1, batch * time, *x.shape[2:]) for x in (q, k, v, g, beta)]
+        bounds = cu_seqlens.tolist()
+        pieces = [
+            recurrent_gated_delta_rule(*[x[:, a:b] for x in flat], use_qk_l2norm=use_qk_l2norm, scale=scale)[0]
+            for a, b in zip(bounds[:-1], bounds[1:])
+        ]
+        return torch.cat(pieces, dim=1).reshape(batch, time, v.shape[2], v.shape[3]), None
     out_dtype = q.dtype
     q, k, v, g, beta = _prepare(q, k, v, g, beta, use_qk_l2norm, scale)
     batch, heads, time, key_dim = k.shape
@@ -70,8 +81,22 @@ def recurrent_gated_delta_rule(
 
 
 def chunk_gated_delta_rule(
-    q, k, v, g, beta, chunk_size=64, initial_state=None, output_final_state=False, use_qk_l2norm=True, scale=None
+    q, k, v, g, beta, chunk_size=64, initial_state=None, output_final_state=False, use_qk_l2norm=True, scale=None,
+    cu_seqlens=None,
 ):
+    if cu_seqlens is not None:
+        if initial_state is not None or output_final_state:
+            raise ValueError("cu_seqlens does not support initial_state/output_final_state")
+        batch, time = q.shape[:2]
+        flat = [x.reshape(1, batch * time, *x.shape[2:]) for x in (q, k, v, g, beta)]
+        bounds = cu_seqlens.tolist()
+        pieces = [
+            chunk_gated_delta_rule(
+                *[x[:, a:b] for x in flat], chunk_size=chunk_size, use_qk_l2norm=use_qk_l2norm, scale=scale
+            )[0]
+            for a, b in zip(bounds[:-1], bounds[1:])
+        ]
+        return torch.cat(pieces, dim=1).reshape(batch, time, v.shape[2], v.shape[3]), None
     out_dtype = q.dtype
     q, k, v, g, beta = _prepare(q, k, v, g, beta, use_qk_l2norm, scale)
     batch, heads, time, key_dim = k.shape
@@ -136,11 +161,27 @@ def fla_available() -> bool:
 
 
 def fla_gated_delta_rule(
-    q, k, v, g, beta, initial_state=None, output_final_state=False, use_qk_l2norm=True, scale=None
+    q, k, v, g, beta, initial_state=None, output_final_state=False, use_qk_l2norm=True, scale=None, cu_seqlens=None
 ):
     # From the fla-core package (0.6.0 checked). It takes the same [batch, time, heads, dim]
     # layout and handles more value heads than key heads itself.
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fla_chunk
+
+    if cu_seqlens is not None:
+        batch, time = q.shape[:2]
+        out, state = fla_chunk(
+            q.reshape(1, batch * time, *q.shape[2:]),
+            k.reshape(1, batch * time, *k.shape[2:]),
+            v.reshape(1, batch * time, *v.shape[2:]),
+            g=g.float().reshape(1, batch * time, *g.shape[2:]),
+            beta=beta.reshape(1, batch * time, *beta.shape[2:]),
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm,
+            cu_seqlens=cu_seqlens.to(device=q.device, dtype=torch.long),
+        )
+        return out.reshape(batch, time, v.shape[2], v.shape[3]), state
 
     return fla_chunk(
         q,
@@ -155,19 +196,23 @@ def fla_gated_delta_rule(
     )
 
 
-def gated_delta_rule(q, k, v, g, beta, backend="auto", chunk_size=64, initial_state=None, output_final_state=False):
+def gated_delta_rule(
+    q, k, v, g, beta, backend="auto", chunk_size=64, initial_state=None, output_final_state=False, cu_seqlens=None
+):
     """Pick a version. "auto": one token -> recurrent; NVIDIA GPU with fla -> fla; else chunked."""
     if backend == "auto":
-        if q.shape[1] == 1:
+        if q.shape[1] == 1 and cu_seqlens is None:
             backend = "recurrent"
         elif q.is_cuda and fla_available():
             backend = "fla"
         else:
             backend = "chunked"
     if backend == "recurrent":
-        return recurrent_gated_delta_rule(q, k, v, g, beta, initial_state, output_final_state)
+        return recurrent_gated_delta_rule(q, k, v, g, beta, initial_state, output_final_state, cu_seqlens=cu_seqlens)
     if backend == "chunked":
-        return chunk_gated_delta_rule(q, k, v, g, beta, chunk_size, initial_state, output_final_state)
+        return chunk_gated_delta_rule(
+            q, k, v, g, beta, chunk_size, initial_state, output_final_state, cu_seqlens=cu_seqlens
+        )
     if backend == "fla":
-        return fla_gated_delta_rule(q, k, v, g, beta, initial_state, output_final_state)
+        return fla_gated_delta_rule(q, k, v, g, beta, initial_state, output_final_state, cu_seqlens=cu_seqlens)
     raise ValueError(f"unknown backend {backend!r}")

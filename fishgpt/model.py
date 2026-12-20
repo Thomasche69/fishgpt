@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from .cache import FishCache
 from .config import FishConfig
 from .layers import DecoderLayer, GatedDeltaNet, GatedRMSNorm, RotaryEmbedding, ZeroCenteredRMSNorm
-from .moe import SparseMoeBlock, balance_loss, expert_counts
+from .moe import SparseMoeBlock, balance_loss, expert_counts, router_z_loss
 
 
 @dataclass
@@ -38,7 +38,10 @@ class MTP(nn.Module):
         self.pre_fc_norm_embedding = ZeroCenteredRMSNorm(d, config.rms_norm_eps)
         self.pre_fc_norm_hidden = ZeroCenteredRMSNorm(d, config.rms_norm_eps)
         self.fc = nn.Linear(2 * d, d, bias=False)
-        self.layers = nn.ModuleList(DecoderLayer(config, "full_attention") for _ in range(config.mtp_num_layers))
+        # Always dense SwiGLU (even on MoE models, as in DeepSeek-V3) so MTP never adds unbalanced experts.
+        self.layers = nn.ModuleList(
+            DecoderLayer(config, "full_attention", force_dense=True) for _ in range(config.mtp_num_layers)
+        )
         self.norm = ZeroCenteredRMSNorm(d, config.rms_norm_eps)
 
 
@@ -95,72 +98,109 @@ class FishGPT(nn.Module):
         return F.linear(h, weight)
 
     def forward(
-        self, input_ids: torch.Tensor, cache: FishCache | None = None, return_mtp: bool = False
+        self,
+        input_ids: torch.Tensor,
+        cache: FishCache | None = None,
+        return_mtp: bool = False,
+        doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
     ) -> FishOutput:
-        h, positions = self._trunk(input_ids, cache)
+        h, positions = self._trunk(input_ids, cache, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
         logits = self.output_layer(self.norm(h))
         mtp_logits = None
         if return_mtp and self.mtp is not None:
-            mtp_logits = self.output_layer(self._mtp_hidden(input_ids, h, positions))
+            mtp_logits = self.output_layer(self._mtp_hidden(input_ids, h, positions, doc_ids=doc_ids))
         return FishOutput(logits=logits, hidden=h, mtp_logits=mtp_logits)
 
-    def _trunk(self, input_ids: torch.Tensor, cache: FishCache | None = None, router_logits: list | None = None):
+    def _trunk(
+        self,
+        input_ids: torch.Tensor,
+        cache: FishCache | None = None,
+        router_logits: list | None = None,
+        doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+    ):
         """Embedding and all decoder layers: the last hidden state, before the final norm.
-        Given a list, an MoE model's layers append their router scores to it, in order."""
+        Given a list, an MoE model's layers append their router scores to it, in order.
+        With `doc_ids` [batch, time] (training only), resets RoPE positions, attention masks,
+        conv1d taps and DeltaNet recurrent states at every document/conversation boundary."""
         time = input_ids.shape[1]
-        start = cache.seq_len if cache is not None else 0
-        positions = torch.arange(start, start + time, device=input_ids.device)
+        if doc_ids is not None and cache is None:
+            positions = positions_from_doc_ids(doc_ids)
+            if cu_seqlens is None:
+                cu_seqlens = cu_seqlens_from_doc_ids(doc_ids)
+        else:
+            start = cache.seq_len if cache is not None else 0
+            positions = torch.arange(start, start + time, device=input_ids.device)
         h = self.embed_tokens(input_ids)
         cos, sin = self.rotary(positions, h.dtype)
         for i, layer in enumerate(self.layers):
-            h = layer(h, cos, sin, cache, i, router_logits)
+            h = layer(h, cos, sin, cache, i, router_logits, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
         if cache is not None:
             cache.seq_len += time
         return h, positions
 
-    def _mtp_hidden(self, input_ids: torch.Tensor, hidden: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def _mtp_hidden(
+        self,
+        input_ids: torch.Tensor,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        doc_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Position t combines hidden[t] with the embedding of token t+1; its output predicts token t+2."""
         cfg = self.config
         h = hidden if cfg.mtp_hidden == "pre_norm" else self.norm(hidden)
         e = self.mtp.pre_fc_norm_embedding(self.embed_tokens(input_ids[:, 1:]))
         h = self.mtp.pre_fc_norm_hidden(h[:, :-1])
         x = self.mtp.fc(torch.cat([e, h] if cfg.mtp_concat_order == "embed_first" else [h, e], dim=-1))
-        cos, sin = self.rotary(positions[1:], x.dtype)
+        pos = positions[:, 1:] if positions.ndim == 2 else positions[1:]
+        cos, sin = self.rotary(pos, x.dtype)
+        # Slot t mixes h[t] (doc_ids[t]) and embed[t+1] (doc_ids[t+1]). Using doc_ids[:, :-1]
+        # assigns any cross-boundary slot to the ending document so the next document never
+        # attends to it (and causal masking prevents earlier slots from seeing it).
+        mtp_docs = doc_ids[:, :-1] if doc_ids is not None else None
         for layer in self.mtp.layers:
-            x = layer(x, cos, sin)
+            x = layer(x, cos, sin, doc_ids=mtp_docs)
         return self.mtp.norm(x)
 
-    def loss(self, input_ids: torch.Tensor, mtp_weight: float = 0.0, chunk_tokens: int = 4096,
-             loss_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, dict]:
+    def loss(
+        self,
+        input_ids: torch.Tensor,
+        mtp_weight: float = 0.0,
+        chunk_tokens: int = 4096,
+        loss_mask: torch.Tensor | None = None,
+        doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict]:
         """Next-token cross-entropy, plus mtp_weight x the token-after-next loss if asked for.
 
         `loss_mask` (same shape as input_ids) marks the tokens the model should learn to
         produce; the chat stage marks only the assistant's replies. Each loss is the mean over
-        the marked tokens it predicts. Without a mask, every token counts.
+        the marked tokens it predicts. Without a mask, every token counts (except cross-document
+        predictions when `doc_ids` is given).
 
-        The output layer's scores (one per vocabulary entry, for every token) are by far the
-        biggest tensor in training: batch 8 x 1024 tokens x 49,152 entries is 1.6 GB in fp32,
-        and cross-entropy keeps more copies for the backward pass. So the loss is computed
-        `chunk_tokens` tokens at a time, and each chunk's scores are recomputed during the
-        backward pass instead of kept. Same result, a fraction of the memory.
-
-        An MoE model adds router_aux_loss_coef x the balancing loss (moe.balance_loss over the
-        main layers' routers, not the MTP head's). It reports that loss before the weight as
-        parts["balance"], and parts["expert_counts"]: token copies per (layer, expert).
+        `doc_ids` [batch, time] isolates packed documents or conversations across RoPE,
+        GatedAttention, DeltaNet conv1d and DeltaNet recurrence (pass precomputed `cu_seqlens`
+        from the CPU loader to avoid host syncs inside torch.compile).
         """
 
         def targets(shift: int) -> torch.Tensor:
             t = input_ids[:, shift:]
-            return t if loss_mask is None else t.masked_fill(~loss_mask[:, shift:].bool(), IGNORE)
+            if loss_mask is not None:
+                t = t.masked_fill(~loss_mask[:, shift:].bool(), IGNORE)
+            if doc_ids is not None:
+                same = doc_ids[:, shift:] == doc_ids[:, :-shift]
+                t = t.masked_fill(~same, IGNORE)
+            return t
 
         router_logits = [] if self.config.num_experts > 0 else None
-        h, positions = self._trunk(input_ids, router_logits=router_logits)
+        h, positions = self._trunk(input_ids, router_logits=router_logits, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
         weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
         main = chunked_cross_entropy(self.norm(h)[:, :-1], weight, targets(1), chunk_tokens)
         parts = {"main": main.detach()}
         total = main
         if mtp_weight > 0 and self.mtp is not None and input_ids.shape[1] > 2:
-            mtp_h = self._mtp_hidden(input_ids, h, positions)[:, :-1]
+            mtp_h = self._mtp_hidden(input_ids, h, positions, doc_ids=doc_ids)[:, :-1]
             mtp = chunked_cross_entropy(mtp_h, weight, targets(2), chunk_tokens)
             parts["mtp"] = mtp.detach()
             total = total + mtp_weight * mtp
@@ -170,10 +210,64 @@ class FishGPT(nn.Module):
             parts["balance"] = balance.detach()
             parts["expert_counts"] = expert_counts(router_logits, top_k)
             total = total + self.config.router_aux_loss_coef * balance
+            if self.config.router_z_loss_coef > 0:
+                z = router_z_loss(router_logits)
+                parts["z_loss"] = z.detach()
+                total = total + self.config.router_z_loss_coef * z
         return total, parts
 
 
 IGNORE = -100  # a target the loss skips (F.cross_entropy's ignore_index)
+
+
+def doc_ids_from_eos(input_ids: torch.Tensor, eos_id: int) -> torch.Tensor:
+    """Assign incrementing segment IDs per row; a new segment begins immediately after `eos_id`."""
+    ended = input_ids == eos_id
+    starts = F.pad(ended[:, :-1], (1, 0), value=False)
+    return starts.cumsum(dim=1)
+
+
+def positions_from_doc_ids(doc_ids: torch.Tensor) -> torch.Tensor:
+    """0-indexed token positions inside each document/conversation segment (no host syncs)."""
+    batch, time = doc_ids.shape
+    idx = torch.arange(time, device=doc_ids.device).expand(batch, time)
+    new_seg = torch.ones((batch, time), dtype=torch.bool, device=doc_ids.device)
+    if time > 1:
+        new_seg[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+    seg_start = torch.where(new_seg, idx, 0).cummax(dim=1).values
+    return idx - seg_start
+
+
+def cu_seqlens_from_doc_ids(doc_ids: torch.Tensor) -> torch.Tensor:
+    """1-D cumulative segment offsets for the flattened [1, batch*time] layout expected by fla."""
+    batch, time = doc_ids.shape
+    new_seg = torch.ones((batch, time), dtype=torch.bool, device=doc_ids.device)
+    if time > 1:
+        new_seg[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+    starts = torch.nonzero(new_seg.reshape(-1), as_tuple=False).squeeze(-1)
+    end = starts.new_tensor([batch * time])
+    return torch.cat([starts, end]).to(torch.long)
+
+_LIGER_CE = None
+_LIGER_CHECKED = False
+
+
+def liger_available() -> bool:
+    global _LIGER_CE, _LIGER_CHECKED
+    if not _LIGER_CHECKED:
+        _LIGER_CHECKED = True
+        try:
+            from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
+
+            _LIGER_CE = LigerFusedLinearCrossEntropyLoss(ignore_index=IGNORE, reduction="mean")
+        except Exception:
+            _LIGER_CE = None
+    return _LIGER_CE is not None
+
+
+@torch.compiler.assume_constant_result
+def _use_liger(is_cuda: bool) -> bool:
+    return is_cuda and liger_available()
 
 
 def _cross_entropy_sum(h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -182,13 +276,20 @@ def _cross_entropy_sum(h: torch.Tensor, weight: torch.Tensor, targets: torch.Ten
     return F.cross_entropy(logits, targets, reduction="sum", ignore_index=IGNORE)
 
 
-def chunked_cross_entropy(h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, chunk_tokens: int) -> torch.Tensor:
+def chunked_cross_entropy(
+    h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, chunk_tokens: int, use_liger: bool = True
+) -> torch.Tensor:
     """Mean cross-entropy of F.linear(h, weight) against the targets that aren't IGNORE,
-    without ever holding all the scores. 0 when every target is IGNORE."""
-    from torch.utils.checkpoint import checkpoint
-
+    without ever holding all the scores. Uses Liger's fused linear cross-entropy on CUDA when
+    installed (no backward vocab recomputation); falls back to checkpointed chunks everywhere else.
+    0 when every target is IGNORE."""
     h = h.reshape(-1, h.shape[-1])
     targets = targets.reshape(-1)
+    if use_liger and _use_liger(h.is_cuda):
+        return _LIGER_CE(weight.to(h.dtype), h.contiguous(), targets.contiguous())
+
+    from torch.utils.checkpoint import checkpoint
+
     total = h.new_zeros((), dtype=torch.float32)
     for start in range(0, h.shape[0], chunk_tokens):
         end = start + chunk_tokens

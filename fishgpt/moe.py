@@ -184,6 +184,13 @@ def balance_loss(router_logits: list[torch.Tensor], top_k: int) -> torch.Tensor:
     return torch.stack(losses).mean()
 
 
+def router_z_loss(router_logits: list[torch.Tensor]) -> torch.Tensor:
+    """ST-MoE / OLMoE router z-loss: mean squared logsumexp of router logits across all layers.
+    Keeps bf16 router logits bounded so softmax never saturates or spikes."""
+    losses = [torch.logsumexp(_upcast(logits), dim=-1).square().mean() for logits in router_logits]
+    return torch.stack(losses).mean()
+
+
 def expert_counts(router_logits: list[torch.Tensor], top_k: int) -> torch.Tensor:
     """(layers, E) int64, detached: how many token copies each layer's experts got."""
     return torch.stack([_counts(route(logits.detach(), top_k)[1], logits.shape[-1]) for logits in router_logits])

@@ -17,29 +17,31 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 import time
 import traceback
 import typing
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from fishgpt.config import fish_m, fish_m_moe, fish_s, fish_s_moe, saved_config
+from fishgpt.config import fish_l, fish_m, fish_m_moe, fish_s, fish_s_moe, saved_config
 from fishgpt.data.hub import HubError, HubStore, redact
 from fishgpt.data.shards import VerifyError, fetch, load_manifest, read_tokens
 from fishgpt.data.tokenizer import EOS_ID, IM_END_ID, IM_START_ID, decode, encode
 from fishgpt.generate import generate
 from fishgpt.kernels.gated_delta import fla_available
-from fishgpt.model import FishGPT
+from fishgpt.model import FishGPT, liger_available
 from fishgpt.train.checkpoint import Checkpoints, MirrorError
-from fishgpt.train.loader import ChatStream, PretrainStream
+from fishgpt.train.loader import ChatStream, PretrainStream, ShardPrefetcher
 from fishgpt.train.loop import TrainConfig, autocast, train
 from prepare_data import PLACEHOLDER, default_work
 
-PRESETS = {"fish_s": fish_s, "fish_m": fish_m, "fish_s_moe": fish_s_moe, "fish_m_moe": fish_m_moe}
+PRESETS = {"fish_s": fish_s, "fish_m": fish_m, "fish_l": fish_l,
+           "fish_s_moe": fish_s_moe, "fish_m_moe": fish_m_moe}
 # Where the chat stage starts from differs from pretraining: a trained model, a smaller dataset.
 STAGE_DEFAULTS = {"pretrain": {}, "chat": {"epochs": 2.0, "lr": 3e-4, "warmup_steps": 50, "eval_every": 100}}
 PRETRAIN_PROMPTS = ("The capital of France is", "Photosynthesis is the process by which", "Once upon a time,")
@@ -60,6 +62,9 @@ def parse(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--mirror", nargs="?", const="", metavar="REPO",
                    help="also keep the newest checkpoint on Hugging Face, in runs/<run>/ of REPO (default: the dataset repo)")
     p.add_argument("--init-from", metavar="FILE", help="start from these weights (a final.pt or checkpoint, here or on the mirror)")
+    p.add_argument("--data-prefix", metavar="NAME", help="dataset folder in the Hub repo (default: pretrain or chat; e.g. anneal, chat_v2)")
+    p.add_argument("--rope-theta", type=float, default=None, help="override preset rope_theta (e.g. 100000 for 2k pretraining)")
+    p.add_argument("--router-z-loss-coef", type=float, default=None, help="override MoE router z-loss weight (e.g. 0.001)")
     p.add_argument("--device", help="cuda, mps or cpu (default: cuda if there is one)")
     p.add_argument("--no-samples", action="store_true", help="don't write sample text at each evaluation")
     hints = typing.get_type_hints(TrainConfig)
@@ -101,28 +106,51 @@ class Log:
 # ---- data -------------------------------------------------------------------------------------
 
 
-def pretrain_data(store, work: Path, cfg: TrainConfig, log) -> tuple[PretrainStream, list]:
-    splits = load_manifest(store, work, "pretrain")["splits"]
+def pretrain_data(
+    store, work: Path, cfg: TrainConfig, log, data_prefix: str = "pretrain", hub_lock: threading.Lock | None = None
+) -> tuple[PretrainStream, list, ShardPrefetcher | None]:
+    splits = load_manifest(store, work, data_prefix)["splits"]
+    train_shards = splits["train"]["shards"]
+    val_shards = splits["val"]["shards"]
 
-    def stream(split: str) -> PretrainStream:
-        # Everything is downloaded (and checked) now, not as the run reaches it: a download mid-run
-        # would leave the GPU idle, and could fail while a checkpoint upload rewrites the repo's history.
-        shards = splits[split]["shards"]
-        log(f"downloading and checking the {split} data: {len(shards)} shards, "
-            f"{sum(s['tokens'] for s in shards) * 2 / 1e9:.1f} GB")
+    prefetch = cfg.prefetch_shards
+    if prefetch is None:
+        prefetch = 3 if len(train_shards) > 20 else 0
+
+    prefetcher: ShardPrefetcher | None = None
+    if prefetch > 0:
+        log(f"{data_prefix} train: {len(train_shards)} shards ({sum(s['tokens'] for s in train_shards) * 2 / 1e9:.1f} GB) "
+            f"— prefetching {prefetch} shards at a time on demand")
+        prefetcher = ShardPrefetcher(store, work, train_shards, prefetch=prefetch, hub_lock=hub_lock)
+        train_stream = PretrainStream(
+            [s["tokens"] for s in train_shards], prefetcher.fetch, cfg.seq_len, cfg.micro_batch,
+            return_doc_ids=cfg.isolate_docs,
+        )
+    else:
+        log(f"downloading and checking the {data_prefix} train data: {len(train_shards)} shards, "
+            f"{sum(s['tokens'] for s in train_shards) * 2 / 1e9:.1f} GB")
         paths = []
-        for i, shard in enumerate(shards, 1):
+        for i, shard in enumerate(train_shards, 1):
             paths.append(fetch(store, work, shard))
-            if i % 10 == 0 and i < len(shards):
-                log(f"  {i}/{len(shards)}")
-        return PretrainStream([s["tokens"] for s in shards], lambda i: paths[i], cfg.seq_len, cfg.micro_batch)
+            if i % 10 == 0 and i < len(train_shards):
+                log(f"  {i}/{len(train_shards)}")
+        train_stream = PretrainStream(
+            [s["tokens"] for s in train_shards], lambda i: paths[i], cfg.seq_len, cfg.micro_batch,
+            return_doc_ids=cfg.isolate_docs,
+        )
 
-    train_stream, val = stream("train"), stream("val")
+    log(f"downloading and checking the {data_prefix} val data: {len(val_shards)} shards, "
+        f"{sum(s['tokens'] for s in val_shards) * 2 / 1e9:.1f} GB")
+    val_paths = [fetch(store, work, s) for s in val_shards]
+    val = PretrainStream(
+        [s["tokens"] for s in val_shards], lambda i: val_paths[i], cfg.seq_len, cfg.micro_batch,
+        return_doc_ids=cfg.isolate_docs,
+    )
     n = min(cfg.eval_batches, val.tokens_per_epoch // val.batch)
     evals = [val.next_batch() for _ in range(n)]
-    log(f"pretraining data: {train_stream.tokens_per_epoch / 1e9:.2f}B tokens per epoch in "
-        f"{len(splits['train']['shards'])} shards; evaluating on {n * val.batch:,} held-out tokens")
-    return train_stream, evals
+    log(f"{data_prefix} data: {train_stream.tokens_per_epoch / 1e9:.2f}B tokens per epoch in "
+        f"{len(train_shards)} shards; evaluating on {n * val.batch:,} held-out tokens")
+    return train_stream, evals, prefetcher
 
 
 def chat_split(store, work: Path, entry: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -130,18 +158,26 @@ def chat_split(store, work: Path, entry: dict) -> tuple[np.ndarray, np.ndarray, 
     return read_tokens(paths["tokens.bin"]), read_tokens(paths["mask.bin"], np.uint8), np.load(paths["offsets.npy"])
 
 
-def chat_data(store, work: Path, cfg: TrainConfig, log) -> tuple[ChatStream, list]:
-    splits = load_manifest(store, work, "chat")["splits"]
-    train_stream = ChatStream(*chat_split(store, work, splits["train"]), cfg.seq_len, cfg.micro_batch, seed=cfg.seed)
+def chat_data(
+    store, work: Path, cfg: TrainConfig, log, data_prefix: str = "chat", hub_lock: threading.Lock | None = None
+) -> tuple[ChatStream, list, None]:
+    splits = load_manifest(store, work, data_prefix)["splits"]
+    train_stream = ChatStream(
+        *chat_split(store, work, splits["train"]), cfg.seq_len, cfg.micro_batch,
+        seed=cfg.seed, return_doc_ids=cfg.isolate_docs,
+    )
     # Evaluation: a fixed random set of packed test rows, in batches of up to micro_batch rows.
-    one = ChatStream(*chat_split(store, work, splits["test"]), cfg.seq_len, rows=1, seed=cfg.seed)
+    one = ChatStream(
+        *chat_split(store, work, splits["test"]), cfg.seq_len, rows=1,
+        seed=cfg.seed, return_doc_ids=cfg.isolate_docs,
+    )
     rows = [one.next_batch() for _ in range(min(len(one.packs), cfg.eval_batches * cfg.micro_batch))]
     evals = [tuple(torch.cat(part) for part in zip(*rows[i:i + cfg.micro_batch]))
              for i in range(0, len(rows), cfg.micro_batch)]
-    log(f"chat data: {len(train_stream.packs):,} packed rows of {cfg.seq_len} ({train_stream.tokens_per_epoch / 1e6:.0f}M "
+    log(f"{data_prefix} data: {len(train_stream.packs):,} packed rows of {cfg.seq_len} ({train_stream.tokens_per_epoch / 1e6:.0f}M "
         f"tokens per epoch); {train_stream.truncated:,} conversations longer than a row keep only their start; "
         f"evaluating on {len(rows):,} test rows")
-    return train_stream, evals
+    return train_stream, evals, None
 
 
 # ---- the model ------------------------------------------------------------------------------
@@ -156,15 +192,28 @@ def init_from(source: str, mirror, out: Path, model: FishGPT, log) -> None:
     saved = torch.load(path, map_location="cpu", weights_only=True)
     mine = asdict(model.config)
     theirs = saved_config(saved["model_config"])
-    if theirs != mine:
-        differ = ", ".join(f"{k} {theirs.get(k)} there, {mine.get(k)} here"
-                           for k in sorted(mine) if theirs.get(k) != mine.get(k))
-        hint = " (MTP layers exist only with --mtp-weight above 0)" if "mtp_num_layers" in differ else ""
+    drop_mtp = theirs.get("mtp_num_layers", 0) > 0 and mine.get("mtp_num_layers", 0) == 0
+    # Non-structural hyperparameters that may legitimately change between stages (e.g. ABF context
+    # extension changing rope_theta, or toggling router z-loss / discarding the MTP head for SFT).
+    allowed = {"rope_theta", "router_aux_loss_coef", "router_z_loss_coef"} | ({"mtp_num_layers"} if drop_mtp else set())
+    bad = [k for k in sorted(mine) if theirs.get(k) != mine.get(k) and k not in allowed]
+    if bad:
+        differ = ", ".join(f"{k} {theirs.get(k)} there, {mine.get(k)} here" for k in bad)
+        hint = " (MTP layers exist only with --mtp-weight above 0)" if "mtp_num_layers" in bad else ""
         raise ValueError(f"--init-from {source} holds a different model: {differ}{hint}")
-    model.load_state_dict(saved["model"])
+    weights = saved["model"]
+    notes = []
+    if drop_mtp:
+        weights = {k: v for k, v in weights.items() if not k.startswith("mtp.")}
+        notes.append("dropped MTP head")
+    for k in ("rope_theta", "router_aux_loss_coef", "router_z_loss_coef"):
+        if theirs.get(k) != mine.get(k):
+            notes.append(f"{k} {theirs.get(k)} -> {mine.get(k)}")
+    model.load_state_dict(weights)
     loss = saved.get("eval_loss")
+    note_str = f" ({', '.join(notes)})" if notes else ""
     log(f"initial weights from {source} (step {saved['step']:,}" + (f", eval loss {loss:.4f})" if loss else ")") +
-        "; a checkpoint of this run, if there is one, still comes first")
+        f"{note_str}; a checkpoint of this run, if there is one, still comes first")
 
 
 def prompt_ids(stage: str, text: str) -> list[int]:
@@ -223,12 +272,8 @@ def main(argv: list[str], store=None, work: Path | None = None, model_config=Non
     except ValueError as e:
         print(f"Stopped: {e}")
         return 2
-    experts = (model_config if model_config is not None else PRESETS[args.model]()).num_experts
-    if experts and cfg.mtp_weight > 0:  # MoE in the MTP head is out of scope: nothing would balance its experts
-        print(f"Stopped: --mtp-weight {cfg.mtp_weight:g} would add an MTP layer of {experts} experts, and MTP "
-              "stays off for MoE models; leave --mtp-weight at 0 (its default)")
-        return 2
     model_name = args.model if model_config is None else "custom"
+    data_prefix = args.data_prefix or cfg.stage
     run = args.run or f"{cfg.stage}-{model_name}"
     prefix = f"runs/{run}"
     out = Path(args.out) if args.out else default_out(run)
@@ -238,6 +283,7 @@ def main(argv: list[str], store=None, work: Path | None = None, model_config=Non
     work = Path(work) if work is not None else default_work()
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     start = time.perf_counter()
+    prefetcher: ShardPrefetcher | None = None
     try:
         if store is None:
             store = HubStore(repo)
@@ -250,19 +296,32 @@ def main(argv: list[str], store=None, work: Path | None = None, model_config=Non
             if not fla_available():
                 log("fla-core isn't installed: the DeltaNet layers use the slower PyTorch version "
                     "(pip install fla-core==0.6.0)")
+            log("loss kernel: Liger fused linear cross-entropy" if liger_available() else
+                "loss kernel: checkpointed chunked cross-entropy (pip install liger-kernel for +10-15% speed)")
         else:
             log(f"device: {device} (float32: no bf16 autocast off CUDA)")
 
         torch.manual_seed(cfg.seed)
+        overrides: dict = {}
+        if args.rope_theta is not None:
+            overrides["rope_theta"] = args.rope_theta
+        if args.router_z_loss_coef is not None:
+            overrides["router_z_loss_coef"] = args.router_z_loss_coef
         if model_config is None:  # the MTP layers only exist when they're trained
-            model_config = PRESETS[args.model](mtp_num_layers=1 if cfg.mtp_weight > 0 else 0)
+            overrides["mtp_num_layers"] = 1 if cfg.mtp_weight > 0 else 0
+            model_config = PRESETS[args.model](**overrides)
+        elif overrides:
+            model_config = replace(model_config, **overrides)
         model = FishGPT(model_config)
         log(f"model: {model_name}, {model.num_params() / 1e6:.1f}M parameters")
         if args.init_from:
             init_from(args.init_from, mirror, out, model, log)
-        stream, evals = (pretrain_data if cfg.stage == "pretrain" else chat_data)(store, work, cfg, log)
+        hub_lock = threading.Lock()
+        stream, evals, prefetcher = (pretrain_data if cfg.stage == "pretrain" else chat_data)(
+            store, work, cfg, log, data_prefix=data_prefix, hub_lock=hub_lock
+        )
         restore_metrics(mirror, prefix, out)
-        checkpoints = Checkpoints(out / "checkpoints", mirror, prefix=prefix, log=log)
+        checkpoints = Checkpoints(out / "checkpoints", mirror, prefix=prefix, log=log, hub_lock=hub_lock)
         samples = None if args.no_samples else sampler(cfg.stage, device)
         result = train(cfg, model, stream, evals, checkpoints, out, device, samples=samples, log=log)
     except torch.OutOfMemoryError:
@@ -276,6 +335,9 @@ def main(argv: list[str], store=None, work: Path | None = None, model_config=Non
     except Exception:  # noqa: BLE001 - show the whole traceback, with the token blanked out
         log("\nStopped by an unexpected error:\n" + redact(traceback.format_exc(), os.environ.get("HF_TOKEN")))
         return 1
+    finally:
+        if prefetcher is not None:
+            prefetcher.close()
     log(f"{result['status']} after {(time.perf_counter() - start) / 60:.1f} min in this session")
     return 130 if result["status"] == "interrupted" else 0
 

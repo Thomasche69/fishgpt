@@ -1,9 +1,9 @@
 """Model settings for fishgpt, plus the presets in PRESETS.
 
 The design copies the Qwen3.5-0.8B language model. `qwen35_08b()` is that exact shape (used
-only to check our code against Qwen's real weights); `fish_s()` and `fish_m()` are the same
-design shrunk for training on one GPU; `fish_s_moe()` and `fish_m_moe()` are those two with a
-64-expert mixture of experts in place of each dense feed-forward block.
+only to check our code against Qwen's real weights); `fish_s()`, `fish_m()` and `fish_l()` are
+the same design sized for training on one GPU; `fish_s_moe()` and `fish_m_moe()` are `fish_s`
+and `fish_m` with a 64-expert mixture of experts in place of each dense feed-forward block.
 """
 
 from dataclasses import asdict, dataclass, field, replace
@@ -51,6 +51,7 @@ class FishConfig:
     moe_intermediate_size: int = 0  # each expert's width
     shared_expert_intermediate_size: int = 0  # the always-on shared expert's width
     router_aux_loss_coef: float = 0.01  # weight of the load-balancing loss
+    router_z_loss_coef: float = 0.0  # optional router z-loss (e.g. 1e-3 stabilizes bf16 MoE routing)
 
     # Filled in by __post_init__
     layer_types: list[str] = field(default_factory=list)
@@ -93,6 +94,8 @@ class FishConfig:
             if self.moe_intermediate_size <= 0 or self.shared_expert_intermediate_size <= 0:
                 problems.append("moe_intermediate_size and shared_expert_intermediate_size must be above 0 "
                                 "when num_experts is")
+        if self.router_z_loss_coef < 0:
+            problems.append(f"router_z_loss_coef ({self.router_z_loss_coef}) can't be negative")
         if problems:
             raise ValueError("Bad FishConfig:\n  " + "\n  ".join(problems))
 
@@ -136,6 +139,11 @@ def fish_m(**overrides) -> FishConfig:
     return scaled(768, 16, **overrides)
 
 
+def fish_l(**overrides) -> FishConfig:
+    """Larger dense runs (e.g. G4 96 GB): width 1024, 20 layers (465.4M params, 49,152 vocab)."""
+    return scaled(1024, 20, **overrides)
+
+
 def moe_width(intermediate_size: int) -> int:
     """An expert's width: the dense feed-forward width over 5, rounded to a multiple of 32."""
     return round(intermediate_size / 5 / 32) * 32
@@ -170,5 +178,5 @@ def _nearest_divisor(n: int, target: float) -> int:
     return min(divisors, key=lambda d: (abs(d - target), -d))
 
 
-PRESETS = {"qwen35_08b": qwen35_08b, "fish_s": fish_s, "fish_m": fish_m,
+PRESETS = {"qwen35_08b": qwen35_08b, "fish_s": fish_s, "fish_m": fish_m, "fish_l": fish_l,
            "fish_s_moe": fish_s_moe, "fish_m_moe": fish_m_moe}

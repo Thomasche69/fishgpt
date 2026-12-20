@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
@@ -35,8 +36,9 @@ class MirrorError(RuntimeError):
 
 class Checkpoints:
     def __init__(self, folder: Path, mirror: Store | None = None, prefix: str = "run", keep: int = 2,
-                 log: Callable[[str], None] = print):
+                 log: Callable[[str], None] = print, hub_lock: threading.Lock | None = None):
         self.folder, self.mirror, self.prefix, self.keep, self.log = Path(folder), mirror, prefix, keep, log
+        self._hub_lock = hub_lock
         self._worker = ThreadPoolExecutor(max_workers=1) if mirror is not None else None
         self._pending: tuple[Future, tuple] | None = None  # the upload in progress, and what it uploads
         self._failures = 0
@@ -96,12 +98,19 @@ class Checkpoints:
             return job
 
     def _push(self, path: Path, step: int, extras: list[tuple[Path, str]]) -> None:
-        self.mirror.upload(path, f"{self.prefix}/step-{step:07d}/state.pt")
-        for local, name in extras:
-            self.mirror.upload(local, f"{self.prefix}/{name}")
-        for old in self._remote_steps():
-            if old != step:
-                self.mirror.delete_folder(f"{self.prefix}/step-{old:07d}")
+        def _do():
+            self.mirror.upload(path, f"{self.prefix}/step-{step:07d}/state.pt")
+            for local, name in extras:
+                self.mirror.upload(local, f"{self.prefix}/{name}")
+            for old in self._remote_steps():
+                if old != step:
+                    self.mirror.delete_folder(f"{self.prefix}/step-{old:07d}")
+
+        if self._hub_lock is not None:
+            with self._hub_lock:
+                _do()
+        else:
+            _do()
 
     # ---- loading ----------------------------------------------------------------------------
 
