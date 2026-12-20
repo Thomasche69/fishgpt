@@ -25,6 +25,7 @@ import argparse
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import importlib.util
 import io
 import json
 import os
@@ -182,16 +183,39 @@ def build_repo_tarball(repo_root: Path = REPO_ROOT) -> bytes:
     return buf.getvalue()
 
 
+def _load_hub_module(repo_root: Path = REPO_ROOT):
+    """Load fishgpt/data/hub.py directly without importing fishgpt/__init__.py (avoids requiring torch)."""
+    mod_name = "_fishgpt_watchdog_hub"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, repo_root / "fishgpt" / "data" / "hub.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not locate fishgpt/data/hub.py under {repo_root}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _colab_python() -> str:
-    """Find the Python interpreter that has `colab_cli` installed (handles uv tool installs)."""
+    """Find the Python interpreter that has `colab_cli` installed (handles uv tool & pyenv installs)."""
+    if importlib.util.find_spec("colab_cli") is not None:
+        return sys.executable
     colab_bin = shutil.which("colab")
     if colab_bin:
         try:
             first = Path(colab_bin).read_text(errors="ignore").splitlines()[0]
             if first.startswith("#!"):
-                candidate = first[2:].strip().split()[0]
-                if Path(candidate).exists():
-                    return candidate
+                parts = first[2:].strip().split()
+                if parts:
+                    candidate = parts[0]
+                    if Path(candidate).name == "env" and len(parts) >= 2 and Path(parts[1]).name.startswith("python"):
+                        resolved = shutil.which(parts[1])
+                        if resolved:
+                            return resolved
+                    elif Path(candidate).name.startswith("python") and Path(candidate).exists():
+                        return candidate
         except OSError:
             pass
     return sys.executable
@@ -859,7 +883,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         sp.add_argument("--gpu", default="G4", help="Colab GPU accelerator (default: G4)")
         sp.add_argument("--session", default=DEFAULT_SESSION, help="Local Colab session name")
         sp.add_argument("--auth", choices=("adc", "oauth2"), default=None, help="Colab auth strategy (auto-detects ADC)")
-        sp.add_argument("--hf-repo", default=os.environ.get("FISHGPT_DATA_REPO") or DEFAULT_HF_REPO)
+        sp.add_argument("--hf-repo", default=(os.environ.get("FISHGPT_DATA_REPO") or DEFAULT_HF_REPO).strip() or DEFAULT_HF_REPO)
         sp.add_argument("--min-cu", type=float, default=15.0, help="Do not allocate new G4 below this CU balance")
         sp.add_argument("--config", default=str(Path(tempfile.gettempdir()) / "fishgpt-watchdog-sessions.json"))
 
@@ -892,14 +916,15 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: --auth=adc selected but COLAB_ADC_JSON_B64 / ADC file not found.", file=sys.stderr)
         return 2
 
-    hf_token = os.environ.get("HF_TOKEN", "")
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
     if args.cmd in ("tick", "probe") and not hf_token:
         print("Error: set HF_TOKEN in environment variables before running probe/tick.", file=sys.stderr)
         return 2
 
-    from fishgpt.data.hub import HubStore
+    hf_repo = (args.hf_repo or DEFAULT_HF_REPO).strip()
+    HubStore = _load_hub_module().HubStore
 
-    store = HubStore(args.hf_repo) if hf_token else None
+    store = HubStore(hf_repo) if hf_token else None
     colab = ColabClient(auth=auth, config_path=Path(args.config), session_name=args.session)
 
     extra = list(getattr(args, "train_args", []))
@@ -917,7 +942,7 @@ def main(argv: list[str] | None = None) -> int:
         compile_grace_minutes=getattr(args, "compile_grace_minutes", 12.0),
         max_vm_restarts=getattr(args, "max_vm_restarts", 2),
         max_consecutive_crashes=getattr(args, "max_consecutive_crashes", 3),
-        hf_repo=args.hf_repo,
+        hf_repo=hf_repo,
         hf_token=hf_token,
         train_args=tuple(extra),
     )

@@ -11,13 +11,13 @@ import tarfile
 
 import pytest
 
-from fishgpt.data.hub import LocalStore
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("g4_watchdog", REPO_ROOT / "scripts" / "g4_watchdog.py")
 wd = importlib.util.module_from_spec(_SPEC)
 sys.modules["g4_watchdog"] = wd
 _SPEC.loader.exec_module(wd)
+
+LocalStore = wd._load_hub_module(REPO_ROOT).LocalStore
 
 
 class FakeColab:
@@ -330,3 +330,18 @@ def test_probe_uploads_report_and_always_stops_vm(tmp_path):
     colab2 = FakeColab(new_ok=True)
     status2, code2 = wd.run_probe(make_cfg(tmp_path, run="g4-probe"), colab2, store, log=lambda *_: None)
     assert (status2, code2) == ("PROBE_DONE", 0) and colab2.new_calls == 0
+
+
+def test_colab_python_ignores_pyenv_bash_shim(tmp_path, monkeypatch):
+    shim = tmp_path / "colab"
+    shim.write_text("#!/usr/bin/env bash\nexec pyenv exec colab \"$@\"\n")
+    monkeypatch.setattr(wd.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(wd.shutil, "which", lambda name: str(shim) if name == "colab" else None)
+    assert wd._colab_python() == sys.executable
+
+
+def test_parse_args_strips_hf_repo_whitespace(monkeypatch):
+    monkeypatch.setenv("FISHGPT_DATA_REPO", "\tThomasche/fishgpt-data \n")
+    args = wd.parse_args(["status", "--run", "stage1-fish_l"])
+    assert args.hf_repo == "Thomasche/fishgpt-data"
+

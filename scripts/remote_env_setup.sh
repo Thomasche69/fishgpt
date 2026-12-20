@@ -9,6 +9,10 @@ else
   python3 -m pip install -q google-colab-cli huggingface_hub pytest
 fi
 
+if command -v pyenv >/dev/null 2>&1; then
+  pyenv rehash
+fi
+
 if [ -n "${COLAB_ADC_JSON_B64:-}" ]; then
   mkdir -p "${HOME}/.config/gcloud"
   chmod 700 "${HOME}/.config/gcloud"
