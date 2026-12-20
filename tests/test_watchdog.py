@@ -345,3 +345,8 @@ def test_parse_args_strips_hf_repo_whitespace(monkeypatch):
     args = wd.parse_args(["status", "--run", "stage1-fish_l"])
     assert args.hf_repo == "Thomasche/fishgpt-data"
 
+
+def test_timeout_counts_as_capacity_error():
+    assert wd.is_capacity_error("[colab] Allocation request for G4 timed out.")
+
+

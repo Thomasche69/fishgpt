@@ -79,6 +79,7 @@ CAPACITY_PATTERNS = (
     re.compile(r"capacity", re.IGNORECASE),
     re.compile(r"temporarily unavailable", re.IGNORECASE),
     re.compile(r"usage or capacity limit", re.IGNORECASE),
+    re.compile(r"timed out", re.IGNORECASE),
 )
 
 STEP_RE = re.compile(r"step\s+([\d,]+)/([\d,]+)\s*\|\s*loss\s+([0-9.]+).*?\|\s*([\d,]+)\s*tok/s")
@@ -244,13 +245,19 @@ class ColabClient:
     def _base_cmd(self) -> list[str]:
         return [self.colab_bin, f"--auth={self.auth}", "--config", str(self.config_path)]
 
-    def _run(self, args: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess:
+    def _run(
+        self, args: list[str], timeout: float = 120.0, env_extra: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        if env_extra:
+            for k, v in env_extra.items():
+                env.setdefault(k, v)
         return subprocess.run(
             [*self._base_cmd(), *args],
             capture_output=True,
             text=True,
             timeout=timeout,
-            env=os.environ.copy(),
+            env=env,
         )
 
     def usage(self) -> tuple[float | None, float | None, int | None]:
@@ -324,9 +331,34 @@ class ColabClient:
 
     def new_gpu(self, gpu: str = "G4") -> tuple[bool, str]:
         """Allocate a new GPU runtime. Returns (ok, combined_output)."""
-        res = self._run(["new", "-s", self.session_name, "--gpu", gpu], timeout=120.0)
-        combined = (res.stdout + "\n" + res.stderr).strip()
-        return res.returncode == 0, combined
+        try:
+            before_eps = {a.endpoint for a in self.list_assignments(accelerator=gpu)}
+        except Exception:
+            before_eps = set()
+        # Keep colab_cli's internal retry loop well inside our subprocess deadline so
+        # HTTP 502/503/504 and ReadTimeout surface cleanly instead of hitting TimeoutExpired.
+        assign_env = {
+            "COLAB_CLI_ASSIGN_RETRIES": "1",
+            "COLAB_CLI_RETRY_BACKOFF": "5",
+            "COLAB_CLI_REQUEST_TIMEOUT": "90",
+        }
+        try:
+            res = self._run(
+                ["new", "-s", self.session_name, "--gpu", gpu],
+                timeout=210.0,
+                env_extra=assign_env,
+            )
+            combined = (res.stdout + "\n" + res.stderr).strip()
+            return res.returncode == 0, combined
+        except subprocess.TimeoutExpired:
+            try:
+                after = [a for a in self.list_assignments(accelerator=gpu) if a.endpoint not in before_eps]
+                if after:
+                    self.adopt(after[0].endpoint)
+                    return True, f"Adopted {after[0].endpoint} after CLI timeout"
+            except Exception:
+                pass
+            return False, f"Allocation request for {gpu} timed out after 210s"
 
     def stop(self, session_or_endpoint: str) -> bool:
         res = self._run(["stop", "-s", session_or_endpoint], timeout=60.0)
@@ -798,7 +830,7 @@ def run_probe(cfg: TickConfig, colab: ColabClient, store, log=print) -> tuple[st
     if not ok:
         clean_msg = redact(msg, cfg.hf_token)
         if is_capacity_error(clean_msg):
-            log(f"STATUS: G4_UNAVAILABLE | will retry next tick | {cu_str}")
+            log(f"STATUS: G4_UNAVAILABLE | will retry next tick | {cu_str} | detail: {clean_msg[:200]}")
             return "G4_UNAVAILABLE", 0
         log(f"STATUS: ALLOC_ERROR | {clean_msg[:400]}")
         return "ALLOC_ERROR", 1
