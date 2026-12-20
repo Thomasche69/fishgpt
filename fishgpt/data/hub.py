@@ -30,6 +30,7 @@ class Store(Protocol):
     def exists(self, path: str) -> bool: ...
     def size(self, path: str) -> int | None: ...
     def upload(self, local: Path, path: str) -> None: ...
+    def upload_many(self, files: list[tuple[Path, str]], message: str = "Add batch") -> None: ...
     def download(self, path: str, dest: Path) -> Path: ...  # returns dest / path
     def delete_folder(self, prefix: str) -> None: ...  # gone from history too
     def check_write(self) -> None: ...  # raises HubError now if uploads would be refused
@@ -53,6 +54,10 @@ class LocalStore:
         target = self.root / path
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(local, target)
+
+    def upload_many(self, files: list[tuple[Path, str]], message: str = "Add batch") -> None:
+        for local, path in files:
+            self.upload(local, path)
 
     def download(self, path: str, dest: Path) -> Path:
         target = Path(dest) / path
@@ -95,8 +100,11 @@ def _status(e: Exception) -> int | None:
     return getattr(getattr(e, "response", None), "status_code", None)
 
 
-def _may_pass(status: int | None) -> bool:
-    """Worth another try: anything but a refusal (a 4xx other than timeout and too-many-requests)."""
+def _may_pass(status: int | None, error_text: str = "") -> bool:
+    """Worth another try: anything but a refusal (a 4xx other than timeout, rate limit, or HF's
+    transient LFS-pointer race on rapid commits)."""
+    if status == 400 and "LFS pointer pointed to a file that does not exist" in error_text:
+        return True
     return status is None or status in (408, 429) or status >= 500
 
 
@@ -133,6 +141,24 @@ class HubStore:
             repo_id=self.repo_id,
             repo_type="dataset",
             commit_message=f"Add {path}",
+        )
+
+    def upload_many(self, files: list[tuple[Path, str]], message: str = "Add batch") -> None:
+        """Upload multiple files in a single Hub commit (avoids HF's 128 commits/hour limit)."""
+        if not files:
+            return
+        if len(files) == 1:
+            self.upload(*files[0])
+            return
+        from huggingface_hub import CommitOperationAdd
+
+        ops = [CommitOperationAdd(path_in_repo=remote, path_or_fileobj=str(local)) for local, remote in files]
+        self._call(
+            self.api.create_commit,
+            repo_id=self.repo_id,
+            repo_type="dataset",
+            operations=ops,
+            commit_message=message,
         )
 
     def download(self, path: str, dest: Path) -> Path:
@@ -172,8 +198,9 @@ class HubStore:
                 raise
             except Exception as e:  # noqa: BLE001 - every failure gets the same treatment
                 status = _status(e)
-                message = f"{self._explain(status)}: {redact(str(e), self.token)}"
-                if wait is None or not _may_pass(status):
+                raw = str(e)
+                message = f"{self._explain(status)}: {redact(raw, self.token)}"
+                if wait is None or not _may_pass(status, raw):
                     raise HubError(message, status) from None
             print(f"  {message}; trying again in {wait} s", flush=True)
             self.sleep(wait)

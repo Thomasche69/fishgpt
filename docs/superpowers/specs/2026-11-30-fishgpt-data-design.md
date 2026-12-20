@@ -377,3 +377,43 @@ deleted `tokenized/` and purged its large files. It took 1.8 min.
   10M validation).
 - Whether to mix some chat data into the end of pretraining.
 - GPU sessions download `pretrain/` (~8.9 GB) and `chat/` from Hugging Face at the start.
+
+## Development history: v1 (`fish_s`) → v2 (`Fish-1000` on G4)
+
+*Added 2026-12-19, before expanding the corpus for the 1,000 CU G4 campaign (`docs/superpowers/plans/2026-12-19-fish-1000-g4-plan.md`).*
+
+### What v1 produced (preserved as historical record)
+
+- **Pretraining (`pretrain/`, v1):** 4,755,889 documents / **4,438,304,037 tokens** (~8.9 GB as `uint16`), 75.6% `fineweb-edu-dedup` (4 shards: 29, 88, 146, 205) and 24.4% `cosmopedia-v2` (4 shards: 13, 39, 65, 91), from `HuggingFaceTB/smollm-corpus@3ba9d605774198c5868892d7a8deda78031a781f`. Split into 45 training shards (4.428B tokens) and 1 validation shard (10.0M tokens).
+- **Chat (`chat/`, v1):** `HuggingFaceTB/smol-smoltalk@f73fe857d519ff6ac5af2ea67c4d3834da7b8bcc` — 460,341 train conversations (412.97M tokens, 297.95M assistant tokens) and 24,229 test conversations (21.59M tokens).
+- **Model trained on v1:** `fish_s` (87.5M dense) trained on a Colab L4 (~40 h pretrain + ~7.5 h chat, ~130 CU total), saved as `runs/chat-fish_s/final.pt` (step 1,527, chat eval loss **1.2821**). That checkpoint remains untouched and loadable by `chat.py`.
+
+### Why v1's pretraining shards are purged for v2
+
+Hugging Face's free private dataset cap is **100 GB**. Moving from `fish_s` (87.5M on L4) to a 1,000 CU G4 run (`fish_l` 465.4M dense or `fish_m_moe` 1.43B / 227M active) requires **~16B–25B unique pretraining + annealing tokens (~32–50 GB)** plus ~12–35 GB peak headroom for mirrored checkpoints. To avoid losing provenance when freeing the ~8.9 GB of v1 `pretrain/` shards:
+
+1. `prepare_data.py purge-v1` copies the tiny v1 JSON manifests and run logs (`pretrain/manifest.json`, `pretrain/run_log.json`, `chat/manifest.json`, `chat/run_log.json`) into `history/v1/` in the dataset repo (<100 KB total) **before** permanently purging `pretrain/` (and any leftover `tokenized/`).
+2. `V1_PRETRAIN_INPUTS` (aliased as `PRETRAIN_INPUTS`) remains pinned in `fishgpt/data/pretrain.py`, so v1 is reproducible byte-for-byte at any time.
+
+### What v2 changes
+
+- **100% direct-text ungated public sources** (no S3 `blob_id` fetches): adds `HuggingFaceTB/finemath` (`finemath-4plus`), `OpenCoder-LLM/opc-fineweb-code-corpus` (direct-text code), and `HuggingFaceTB/smoltalk2` (`Mid`, `SFT`, `Preference`) alongside `fineweb-edu-dedup` and `cosmopedia-v2`.
+- **Two-stage WSD split (pure `no_think`):** disjoint `pretrain/` (~16B base tokens, 46% edu / 24% cosmopedia / 15% math / 15% code) and `anneal/` (~4B WSD decay tokens: cosmopedia + finemath-4plus + code + clean `smoltalk2` `no_think` science/instruction/Q&A + optional Mac Studio `Muse Glimmer 1.5` distilled knowledge JSONL — no R1 `<think>` backtracking dumps).
+- **Local-disk shuffle (`--local-mix`):** `stage1` can keep tokenized intermediates on Colab High-RAM CPU's local disk so `stage2` uploads only final 100M-token shards—eliminating the 2× Hugging Face storage peak.
+- **Direct-answer SFT (`chat_v2/`):** 19 curated English `no_think` subsets of `HuggingFaceTB/smoltalk2` `SFT` (max 4,096 tokens, stripping any stray `<think>` tags) merged with Mac Studio `Muse Glimmer 1.5` verified knowledge, math, code, and chat traces (inline step-by-step explanations where helpful, zero `<think>` tags).
+
+### What the v2 pretraining run found (2026-12-20)
+
+Ran on Colab High-RAM CPU (`8 vCPUs`, `50 GiB RAM`, `226 GB` disk, `0.26 CU/hr`) against `Thomasche/fishgpt-data`. Total cost: **~1.39 compute units** (~4.1 hours end-to-end).
+
+1. **`purge-v1` (1.9 min):** archived `pretrain/manifest.json`, `pretrain/run_log.json`, `chat/manifest.json`, and `chat/run_log.json` to `history/v1/` before permanently purging v1 `pretrain/`.
+2. **`tokenize-v2 --scale 1.0` (174.9 min):** 57 pinned ungated direct-text Parquet files, 0 skipped documents.
+3. **`mix-v2 --scale 1.0` (32.8 min on batched resume after adding 20-shard Hub commits to stay under HF's 128 commits/hour limit):**
+   - **Total:** `17,818,956` documents, **`15,938,299,307` tokens** (~31.9 GB as `uint16`).
+   - **Train:** `17,807,835` documents, **`15,928,298,894` tokens** in `160` shards:
+     - `fineweb-edu-dedup`: `7,512,973,374` tokens (**47.2%**; `46.0%–48.4%` across full shards)
+     - `cosmopedia-v2`: `3,789,871,676` tokens (**23.8%**; `23.3%–24.2%` across full shards)
+     - `finemath-4plus`: `2,731,661,450` tokens (**17.1%**; `16.0%–18.6%` across full shards)
+     - `opc-code`: `1,893,792,394` tokens (**11.9%**; `11.5%–12.4%` across full shards)
+   - **Validation:** `11,121` documents, **`10,000,413` tokens** in `1` shard (`pretrain/val/00000.bin`).
+4. **`cleanup` (6.6 min):** `verify` passed (all 161 pretrain shards + v1 chat files matched SHA-256, token counts, document counts, and masks), then `tokenized/` was permanently purged (0 files remaining; `pretrain/` 163 files, `chat/` 8 files, `history/v1/` 4 files, `runs/` 9 files).

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from .hub import Store, append_run_log
+from .pretrain import SMOLTALK2_REPO, SMOLTALK2_REVISION, _spread_indices
 from .tokenizer import IM_END_ID, IM_START_ID, encode, tokenizer_info
 
 CHAT_REPO = "HuggingFaceTB/smol-smoltalk"
@@ -38,6 +40,25 @@ CHAT_FILES = {
     "test": ["data/test-00000-of-00001.parquet"],
 }
 ROLES = ("system", "user", "assistant")
+THINK_TAG = "/think"
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+
+# Curated English-focused `no_think` subsets from HuggingFaceTB/smoltalk2 (SFT split).
+# Pure direct answers (inline step-by-step where helpful; zero R1 `<think>` backtracking dumps)
+# so 100% of our ~465M / 227M-active capacity stays focused on one clean conversational style.
+SMOLTALK2_SFT_FILES: list[tuple[str, bool]] = [
+    ("SFT/smoltalk_smollm3_everyday_conversations_no_think-00000-of-00001.parquet", False),
+    *[(f"SFT/smoltalk_smollm3_smol_magpie_ultra_no_think-{i:05d}-of-00006.parquet", False) for i in range(6)],
+    ("SFT/smoltalk_smollm3_explore_instruct_rewriting_no_think-00000-of-00001.parquet", False),
+    ("SFT/smoltalk_smollm3_smol_rewrite_no_think-00000-of-00001.parquet", False),
+    ("SFT/smoltalk_smollm3_smol_summarize_no_think-00000-of-00001.parquet", False),
+    ("SFT/smoltalk_smollm3_systemchats_30k_no_think-00000-of-00001.parquet", False),
+    ("SFT/tulu_3_sft_personas_instruction_following_no_think-00000-of-00001.parquet", False),
+    *[(f"SFT/OpenHermes_2.5_no_think-{i:05d}-of-00002.parquet", False) for i in range(2)],
+    ("SFT/Mixture_of_Thoughts_science_no_think-00000-of-00001.parquet", False),
+    ("SFT/table_gpt_no_think-00000-of-00001.parquet", False),
+    *[(f"SFT/OpenThoughts3_1.2M_no_think_no_think-{i:05d}-of-00003.parquet", False) for i in range(3)],
+]
 
 
 class BadConversation(ValueError):
@@ -154,6 +175,264 @@ def build_chat(store: Store, work: Path, fetch=fetch_chat_file, files=CHAT_FILES
     store.upload(local, "chat/manifest.json")
     append_run_log(store, work, "chat/run_log.json", {
         "command": "chat", "seconds": round(time.perf_counter() - start, 1),
+        "finished_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    })
+    return manifest
+
+
+# ---- v2 dual-mode SFT (SmolTalk2 + Mac Studio Muse Glimmer 1.5 JSONL) -----------------------
+
+
+def fetch_smoltalk2_file(filename: str, dest: Path) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    return Path(hf_hub_download(
+        SMOLTALK2_REPO, filename, repo_type="dataset", revision=SMOLTALK2_REVISION, local_dir=str(dest)
+    ))
+
+
+def with_think_mode(messages: list[dict], enable_thinking: bool) -> list[dict]:
+    """Attach a consistent `/think` marker to the system message when thinking mode is enabled."""
+    if not enable_thinking:
+        return messages
+    out = [dict(m) for m in messages]
+    if out and out[0].get("role") == "system":
+        content = out[0].get("content") or ""
+        if THINK_TAG not in content.splitlines():
+            out[0]["content"] = f"{content}\n{THINK_TAG}" if content.strip() else THINK_TAG
+        return out
+    return [{"role": "system", "content": THINK_TAG}, *out]
+
+
+def check_think_blocks(messages: list[dict], max_think_tokens: int | None) -> bool:
+    """Validate `<think>...</think>` balance and token budget across assistant turns.
+    Returns True if any assistant turn contains a `<think>` block."""
+    has_think = False
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        content = m.get("content") or ""
+        opens, closes = content.count("<think>"), content.count("</think>")
+        if opens != closes:
+            raise BadConversation("malformed think tags")
+        if opens:
+            has_think = True
+            matches = list(_THINK_RE.finditer(content))
+            if len(matches) != opens:
+                raise BadConversation("malformed think tags")
+            if max_think_tokens is not None:
+                for match in matches:
+                    if len(encode([match.group(1)])[0]) > max_think_tokens:
+                        raise BadConversation("think too long")
+    return has_think
+
+
+def strip_think_messages(messages: list[dict]) -> list[dict]:
+    """Remove any `<think>...</think>` blocks from assistant turns (raising BadConversation on
+    unclosed/malformed tags) so pure no-think SFT never trains on `<think>` tags."""
+    out = []
+    for m in messages:
+        d = dict(m)
+        if d.get("role") == "assistant":
+            content = d.get("content") or ""
+            opens, closes = content.count("<think>"), content.count("</think>")
+            if opens != closes:
+                raise BadConversation("malformed think tags")
+            if opens:
+                matches = list(_THINK_RE.finditer(content))
+                if len(matches) != opens:
+                    raise BadConversation("malformed think tags")
+                d["content"] = _THINK_RE.sub("", content).strip()
+        out.append(d)
+    return out
+
+
+def render_clean(messages: list[dict], *, max_seq_len: int | None = 4096) -> Rendered:
+    """Pure no-think rendering: strips any stray `<think>` blocks, validates, and enforces max_seq_len."""
+    rendered = render(strip_think_messages(messages))
+    if max_seq_len is not None and len(rendered.ids) > max_seq_len:
+        raise BadConversation("too long")
+    return rendered
+
+
+def render_dual(
+    messages: list[dict],
+    *,
+    enable_thinking: bool | None = None,
+    max_seq_len: int | None = 4096,
+    max_think_tokens: int | None = 800,
+) -> tuple[Rendered, bool]:
+    """Validate, apply dual-mode `/think` convention, render, and enforce `max_seq_len`."""
+    has_think = check_think_blocks(messages, max_think_tokens)
+    is_think = has_think if enable_thinking is None else (bool(enable_thinking) or has_think)
+    rendered = render(with_think_mode(messages, is_think))
+    if max_seq_len is not None and len(rendered.ids) > max_seq_len:
+        raise BadConversation("too long")
+    return rendered, is_think
+
+
+def _is_test_row(seed: int, key: str, idx: int, test_fraction: float) -> bool:
+    digest = hashlib.blake2b(f"{seed}:{key}:{idx}".encode(), digest_size=8).digest()
+    val = int.from_bytes(digest, "little") / (1 << 64)
+    return val < test_fraction
+
+
+def _iter_jsonl_conversations(path: Path):
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            msgs = row.get("messages")
+            if not isinstance(msgs, list):
+                continue
+            mode = row.get("mode")
+            enable_thinking = True if mode == "think" else (False if mode == "no_think" else None)
+            source = row.get("source") or row.get("domain") or path.stem
+            yield msgs, enable_thinking, source
+
+
+def build_chat_v2(
+    store: Store,
+    work: Path,
+    *,
+    fetch=fetch_smoltalk2_file,
+    files: list[tuple[str, bool]] = SMOLTALK2_SFT_FILES,
+    extra_jsonl: list[Path] | tuple[Path, ...] = (),
+    max_seq_len: int = 4096,
+    max_think_tokens: int = 800,
+    allow_think: bool = False,
+    test_fraction: float = 0.05,
+    prefix: str = "chat_v2",
+    seed: int = 0,
+    log=print,
+) -> dict:
+    """Build the v2 SFT dataset from curated SmolTalk2 + optional local Muse Glimmer 1.5 JSONL.
+    Defaults to pure `no_think` (`allow_think=False`): strips any `<think>` tags and keeps clean
+    direct answers (including inline step-by-step math/code). Set `allow_think=True` to keep
+    `/think` dual-mode traces capped at `max_think_tokens`."""
+    if store.exists(f"{prefix}/manifest.json"):
+        log(f"{prefix} data already prepared, skipping")
+        return json.loads(store.download(f"{prefix}/manifest.json", work).read_text())
+
+    start = time.perf_counter()
+    out_dir = work / prefix
+    out_dir.mkdir(parents=True, exist_ok=True)
+    writers = {}
+    for split in ("train", "test"):
+        paths = [out_dir / f"{split}.tokens.bin", out_dir / f"{split}.mask.bin", out_dir / f"{split}.offsets.npy"]
+        writers[split] = {
+            "paths": paths,
+            "tok_f": open(paths[0], "wb"),
+            "mask_f": open(paths[1], "wb"),
+            "hashes": [hashlib.sha256(), hashlib.sha256()],
+            "offsets": [0],
+            "assistant": 0,
+            "boundary": 0,
+            "think": 0,
+            "no_think": 0,
+            "per_source": Counter(),
+        }
+    dropped = Counter()
+
+    def _add(msgs, enable_thinking: bool | None, source_name: str, key: str, idx: int) -> None:
+        try:
+            if allow_think:
+                r, is_think = render_dual(
+                    msgs, enable_thinking=enable_thinking, max_seq_len=max_seq_len, max_think_tokens=max_think_tokens
+                )
+            else:
+                r, is_think = render_clean(msgs, max_seq_len=max_seq_len), False
+        except BadConversation as e:
+            dropped[str(e)] += 1
+            return
+        split = "test" if _is_test_row(seed, key, idx, test_fraction) else "train"
+        w = writers[split]
+        for f, h, data in ((w["tok_f"], w["hashes"][0], r.ids.astype("<u2").tobytes()),
+                           (w["mask_f"], w["hashes"][1], r.mask.tobytes())):
+            f.write(data)
+            h.update(data)
+        w["offsets"].append(w["offsets"][-1] + len(r.ids))
+        w["assistant"] += int(r.mask.sum())
+        w["boundary"] += r.boundary_tokens
+        w["think" if is_think else "no_think"] += 1
+        w["per_source"][source_name] += 1
+
+    try:
+        for filename, default_think in files:
+            source_path = fetch(filename, work / "download")
+            idx = 0
+            pf = pq.ParquetFile(source_path)
+            cols = [c for c in ("messages", "chat_template_kwargs", "source") if c in pf.schema_arrow.names]
+            for batch in pf.iter_batches(columns=cols):
+                msgs_col = batch.column("messages").to_pylist()
+                kwargs_col = batch.column("chat_template_kwargs").to_pylist() if "chat_template_kwargs" in cols else [None] * len(msgs_col)
+                src_col = batch.column("source").to_pylist() if "source" in cols else [Path(filename).stem] * len(msgs_col)
+                for msgs, kw, src in zip(msgs_col, kwargs_col, src_col):
+                    think_flag = kw.get("enable_thinking") if isinstance(kw, dict) and "enable_thinking" in kw else default_think
+                    _add(msgs, think_flag, src or Path(filename).stem, filename, idx)
+                    idx += 1
+            source_path.unlink()
+            log(f"  {filename}: train {len(writers['train']['offsets']) - 1:,}, test {len(writers['test']['offsets']) - 1:,}")
+
+        for jsonl_path in extra_jsonl:
+            p = Path(jsonl_path)
+            for idx, (msgs, enable_thinking, src) in enumerate(_iter_jsonl_conversations(p)):
+                _add(msgs, enable_thinking, f"distill:{src}", p.name, idx)
+            log(f"  extra {p.name}: train {len(writers['train']['offsets']) - 1:,}, test {len(writers['test']['offsets']) - 1:,}")
+    finally:
+        for w in writers.values():
+            w["tok_f"].close()
+            w["mask_f"].close()
+
+    splits = {}
+    for split, w in writers.items():
+        with open(w["paths"][2], "wb") as f:
+            np.save(f, np.asarray(w["offsets"], dtype=np.int64))
+        for p in w["paths"]:
+            store.upload(p, f"{prefix}/{p.name}")
+        file_entries = [
+            {"file": f"{prefix}/{p.name}", "sha256": h}
+            for p, h in zip(w["paths"], [w["hashes"][0].hexdigest(), w["hashes"][1].hexdigest(),
+                                         hashlib.sha256(w["paths"][2].read_bytes()).hexdigest()])
+        ]
+        splits[split] = {
+            "conversations": len(w["offsets"]) - 1,
+            "tokens": w["offsets"][-1],
+            "assistant_tokens": w["assistant"],
+            "boundary_tokens": w["boundary"],
+            "think_conversations": w["think"],
+            "no_think_conversations": w["no_think"],
+            "per_source": dict(sorted(w["per_source"].items())),
+            "dropped": dict(sorted(dropped.items())) if split == "train" else {},
+            "files": file_entries,
+        }
+        log(f"{prefix} {split}: {splits[split]['conversations']:,} conversations "
+            f"({w['think']:,} think / {w['no_think']:,} no_think), {w['offsets'][-1]:,} tokens "
+            f"({w['assistant']:,} trained on)")
+
+    manifest = {
+        "format": "fishgpt-chat-v2",
+        "prefix": prefix,
+        "allow_think": allow_think,
+        "max_seq_len": max_seq_len,
+        "max_think_tokens": max_think_tokens if allow_think else 0,
+        "seed": seed,
+        "tokenizer": tokenizer_info(),
+        "source": {
+            "repo": SMOLTALK2_REPO,
+            "revision": SMOLTALK2_REVISION,
+            "files": [f for f, _ in files],
+            "extra_jsonl": [Path(p).name for p in extra_jsonl],
+        },
+        "splits": splits,
+    }
+    local = out_dir / "manifest.json"
+    local.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    store.upload(local, f"{prefix}/manifest.json")
+    append_run_log(store, work, f"{prefix}/run_log.json", {
+        "command": "chat-v2", "seconds": round(time.perf_counter() - start, 1),
         "finished_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     })
     return manifest
