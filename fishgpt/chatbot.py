@@ -64,12 +64,13 @@ def fit(messages: list[dict], max_new_tokens: int, context: int = CONTEXT) -> li
 
 
 def reply(model: FishGPT, messages: list[dict], temperature: float = 0.7, top_p: float = 0.9,
-          max_new_tokens: int = 256, generator: torch.Generator | None = None) -> Iterator[str]:
+          max_new_tokens: int = 256, generator: torch.Generator | None = None,
+          context: int = CONTEXT) -> Iterator[str]:
     """The assistant's answer to the chat so far, as it is generated: each item is the whole
     reply up to now. A character spread over several tokens (an emoji, most non-Latin
     letters) only shows once it is complete. The last item is always the final reply.
     Raises TooLong if the newest message leaves no room for a reply."""
-    messages = fit(messages, max_new_tokens)
+    messages = fit(messages, max_new_tokens, context=context)
     device = next(model.parameters()).device
     ids = torch.tensor([prompt_ids(messages)], device=device)
     tokens = stream(model, ids, max_new_tokens, temperature, top_p=top_p if temperature > 0 else None,

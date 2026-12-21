@@ -13,8 +13,10 @@ v2 (Fish-1000 on G4 — multi-source Base + WSD Annealing + dual-mode SmolTalk2/
     !python -u prepare_data.py mix-v2 --local-mix                       # shuffle locally, upload only final pretrain/ shards
     !python -u prepare_data.py anneal --local-mix                       # ~4B WSD decay shards -> anneal/
     !python -u prepare_data.py chat-v2 --extra-jsonl data/glimmer.jsonl # curated SmolTalk2 + Mac Studio Glimmer -> chat_v2/
+    !python -u prepare_data.py pref                                     # SmolTalk2 preference pairs -> pref/
     !python -u prepare_data.py verify --pretrain-prefix pretrain --chat-prefix chat_v2
     !python -u prepare_data.py verify --pretrain-prefix anneal --no-chat
+    !python -u prepare_data.py verify --pref-prefix pref --no-pretrain --no-chat
 
 The dataset repo comes from FISHGPT_DATA_REPO and the token from HF_TOKEN, both set by the
 notebook's setup cell. The token is never put on a command line or printed. Every command
@@ -34,6 +36,7 @@ from pathlib import Path
 
 from fishgpt.data.chat import build_chat, build_chat_v2
 from fishgpt.data.hub import HubError, HubStore, append_run_log, redact
+from fishgpt.data.pref import build_pref
 from fishgpt.data.pretrain import (
     SourceFile,
     archive_and_purge_v1,
@@ -45,9 +48,9 @@ from fishgpt.data.pretrain import (
 from fishgpt.data.shards import VerifyError, verify
 
 COMMANDS = ("tokenize", "mix", "chat", "verify", "cleanup",
-            "purge-v1", "tokenize-v2", "mix-v2", "anneal", "chat-v2")
+            "purge-v1", "tokenize-v2", "mix-v2", "anneal", "chat-v2", "pref")
 WRITES = ("tokenize", "mix", "chat", "cleanup",
-          "purge-v1", "tokenize-v2", "mix-v2", "anneal", "chat-v2")
+          "purge-v1", "tokenize-v2", "mix-v2", "anneal", "chat-v2", "pref")
 DISK_COMMANDS = ("tokenize", "mix", "tokenize-v2", "mix-v2", "anneal")
 PLACEHOLDER = "YOUR-HF-USERNAME"
 MIN_FREE_GB = 30
@@ -67,12 +70,14 @@ def _parse(argv: list[str]) -> argparse.Namespace | None:
     p.add_argument("--prefix", type=str, default=None)
     p.add_argument("--pretrain-prefix", type=str, default="pretrain")
     p.add_argument("--chat-prefix", type=str, default="chat")
+    p.add_argument("--pref-prefix", type=str, default=None)
     p.add_argument("--no-pretrain", action="store_true")
     p.add_argument("--no-chat", action="store_true")
     p.add_argument("--extra-jsonl", type=Path, action="append", default=[])
     p.add_argument("--max-seq-len", type=int, default=4096)
     p.add_argument("--max-think-tokens", type=int, default=800)
     p.add_argument("--allow-think", action="store_true")
+    p.add_argument("--max-pairs", type=int, default=None)
     try:
         return p.parse_args(argv)
     except SystemExit:
@@ -120,11 +125,11 @@ def main(argv: list[str], store=None, work: Path | None = None) -> int:
         elif command == "verify":
             pre_p = None if args.no_pretrain else args.pretrain_prefix
             chat_p = None if args.no_chat else args.chat_prefix
-            print(verify(store, work, pretrain_prefix=pre_p, chat_prefix=chat_p))
+            print(verify(store, work, pretrain_prefix=pre_p, chat_prefix=chat_p, pref_prefix=args.pref_prefix))
         elif command == "cleanup":
             pre_p = None if args.no_pretrain else args.pretrain_prefix
             chat_p = None if args.no_chat else args.chat_prefix
-            print(verify(store, work, pretrain_prefix=pre_p, chat_prefix=chat_p))
+            print(verify(store, work, pretrain_prefix=pre_p, chat_prefix=chat_p, pref_prefix=args.pref_prefix))
             print("\nverify passed; deleting tokenized/ (and its history) from the dataset repo")
             store.delete_folder("tokenized")
             print("done")
@@ -160,6 +165,18 @@ def main(argv: list[str], store=None, work: Path | None = None) -> int:
                 max_seq_len=args.max_seq_len,
                 max_think_tokens=args.max_think_tokens,
                 allow_think=args.allow_think,
+                prefix=prefix,
+            )
+        elif command == "pref":
+            prefix = args.prefix or "pref"
+            build_pref(
+                store,
+                work,
+                extra_jsonl=args.extra_jsonl,
+                max_seq_len=args.max_seq_len,
+                max_think_tokens=args.max_think_tokens,
+                allow_think=args.allow_think,
+                max_pairs=args.max_pairs,
                 prefix=prefix,
             )
     except (HubError, VerifyError, FileNotFoundError, ValueError) as e:

@@ -102,7 +102,7 @@ def describe(model, info: dict) -> str:
     facts += [f"step {step:,}"] if step is not None else []
     facts += [f"val loss {loss:.3f}"] if loss is not None else []
     text = " · ".join(facts) + " · runs only on this computer"
-    if stage != "chat":
+    if stage not in ("chat", "align"):
         text += (f"\n\n**Warning:** this file holds the {stage or 'unknown'}-stage model, not the chat model. "
                  "It continues text instead of answering, so replies won't follow the chat format.")
     return text
@@ -151,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Stopped: couldn't load the tokenizer ({type(e).__name__}: {e}). "
               "The first run needs the internet to fetch it from Hugging Face.")
         return 1
-    if info["stage"] != "chat":
+    if info["stage"] not in ("chat", "align"):
         print(f"Warning: {path} holds the {info['stage'] or 'unknown'}-stage model, not the chat model; "
               "its replies won't follow the chat format.")
     print(f"fishgpt from {path} on {device}. Opening http://127.0.0.1 in your browser; Ctrl-C stops it.")

@@ -50,9 +50,9 @@ def _manifest(store: Store, work: Path, name: str, step: str) -> dict:
 
 
 def load_manifest(store: Store, work: Path, name: str) -> dict:
-    """The manifest of a prepared dataset prefix ("pretrain", "anneal", "chat", "chat_v2", ...),
+    """The manifest of a prepared dataset prefix ("pretrain", "anneal", "chat", "chat_v2", "pref", ...),
     checked against the tokenizer fishgpt loads."""
-    step = {"pretrain": "mix", "anneal": "anneal", "chat": "chat", "chat_v2": "chat-v2"}.get(name, name)
+    step = {"pretrain": "mix", "anneal": "anneal", "chat": "chat", "chat_v2": "chat-v2", "pref": "pref"}.get(name, name)
     return _manifest(store, work, name, step)
 
 
@@ -106,6 +106,36 @@ def _verify_chat(store: Store, work: Path, m: dict, lines: list[str], label: str
     return local
 
 
+def _verify_pref(store: Store, work: Path, m: dict, lines: list[str], label: str = "pref") -> dict[str, tuple]:
+    local = {}
+    for split, s in m["splits"].items():
+        paths = {Path(f["file"]).name: _checked(store, work, f["file"], f["sha256"]) for f in s["files"]}
+        sides = {}
+        for side in ("chosen", "rejected"):
+            tokens = read_tokens(paths[f"{split}.{side}.tokens.bin"])
+            mask = read_tokens(paths[f"{split}.{side}.mask.bin"], np.uint8)
+            offsets = np.load(paths[f"{split}.{side}.offsets.npy"])
+            if not (len(tokens) == len(mask) == offsets[-1] == s[f"{side}_tokens"]) or len(offsets) != s["pairs"] + 1:
+                raise VerifyError(
+                    f"{label} {split} ({side}): tokens, mask and offsets don't line up with each other or the manifest"
+                )
+            if len(tokens) and int(tokens.max()) >= VOCAB_SIZE:
+                raise VerifyError(f"{label}/{split}.{side}.tokens.bin: contains token IDs outside the vocabulary")
+            if int(mask.sum(dtype=np.int64)) != s[f"{side}_assistant_tokens"]:
+                raise VerifyError(
+                    f"{label}/{split}.{side}.mask.bin: marks {int(mask.sum()):,} tokens, "
+                    f"the manifest says {s[f'{side}_assistant_tokens']:,}"
+                )
+            sides[side] = (tokens, mask, offsets)
+        lines.append(
+            f"{label} {split}: {s['pairs']:,} pairs, chosen {s['chosen_tokens']:,} tokens "
+            f"({s['chosen_assistant_tokens']:,} scored), rejected {s['rejected_tokens']:,} tokens "
+            f"({s['rejected_assistant_tokens']:,} scored), dropped {s['dropped'] or 'none'}"
+        )
+        local[split] = (*sides["chosen"], *sides["rejected"])
+    return local
+
+
 def _show_conversation(tokens, mask) -> str:
     """Decode a conversation with the trained-on parts wrapped in [[ ]]."""
     edges = np.flatnonzero(np.diff(mask.astype(np.int8))) + 1
@@ -122,6 +152,7 @@ def verify(
     samples: int = 3,
     pretrain_prefix: str | None = "pretrain",
     chat_prefix: str | None = "chat",
+    pref_prefix: str | None = None,
 ) -> str:
     """Check every file against its manifest; return a report. Raises VerifyError on any problem."""
     work = Path(work)
@@ -134,6 +165,10 @@ def verify(
     if chat_prefix is not None:
         chat = load_manifest(store, work, chat_prefix)
         conversations = _verify_chat(store, work, chat, lines, label=chat_prefix)
+    preferences = None
+    if pref_prefix is not None:
+        pref = load_manifest(store, work, pref_prefix)
+        preferences = _verify_pref(store, work, pref, lines, label=pref_prefix)
     lines.insert(0, "all checksums match; token counts, document counts and the chat mask agree with the manifests")
 
     rng = np.random.default_rng(0)
@@ -151,4 +186,17 @@ def verify(
             a, b = offsets[i], offsets[i + 1]
             lines += [f"\n--- {chat_prefix} train conversation {i:,} ([[ ]] = what the model is trained to write) ---",
                       _show_conversation(tokens[a:b], mask[a:b])]
+    if preferences is not None:
+        c_tok, c_mask, c_off, r_tok, r_mask, r_off = preferences["train"]
+        if len(c_off) > 1:
+            for _ in range(min(samples, len(c_off) - 1)):
+                i = int(rng.integers(len(c_off) - 1))
+                ca, cb = c_off[i], c_off[i + 1]
+                ra, rb = r_off[i], r_off[i + 1]
+                lines += [
+                    f"\n--- {pref_prefix} train pair {i:,} CHOSEN ([[ ]] = scored response) ---",
+                    _show_conversation(c_tok[ca:cb], c_mask[ca:cb]),
+                    f"--- {pref_prefix} train pair {i:,} REJECTED ([[ ]] = scored response) ---",
+                    _show_conversation(r_tok[ra:rb], r_mask[ra:rb]),
+                ]
     return "\n".join(lines)

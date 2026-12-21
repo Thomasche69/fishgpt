@@ -91,7 +91,7 @@ def plot_run(source, png=None, title: str | None = None) -> Path | None:
     everything = [loss for _, loss in train + val]
     low, high = min(everything), max(everything)
     ticks = [t for t in NICE if low * 0.95 <= t <= high * 1.05]
-    if high / low > 1.6 and len(ticks) >= 2:  # a wide range: a log axis keeps the late, slow part readable
+    if low > 0 and high / low > 1.6 and len(ticks) >= 2:  # a wide range: a log axis keeps the late, slow part readable
         ax.set_yscale("log")
         ax.yaxis.set_major_locator(FixedLocator(ticks))
         ax.yaxis.set_minor_locator(NullLocator())
