@@ -107,6 +107,16 @@ def n_targets(ids: torch.Tensor, mask: torch.Tensor | None, doc_ids: torch.Tenso
     return int(keep.sum())
 
 
+def _to_device(t: torch.Tensor | None, device: torch.device) -> torch.Tensor | None:
+    if t is None:
+        return None
+    if device.type == "cuda":
+        if t.device.type == "cpu":
+            t = t.pin_memory()
+        return t.to(device, non_blocking=True)
+    return t.to(device)
+
+
 def accumulate_gradients(model, batches, mtp_weight: float, device: torch.device,
                          loss_fn=None) -> tuple[torch.Tensor, int, dict]:
     """Forward and backward over the micro-batches of one step, each weighted by its share of
@@ -122,11 +132,30 @@ def accumulate_gradients(model, batches, mtp_weight: float, device: torch.device
         if n == 0:
             continue
         cu = cu_seqlens_from_doc_ids(doc_ids) if doc_ids is not None else None
-        ids = ids.to(device, non_blocking=True)
-        mask = None if mask is None else mask.to(device, non_blocking=True)
-        doc_dev = None if doc_ids is None else doc_ids.to(device, non_blocking=True)
-        cu_dev = None if cu is None else cu.to(device, non_blocking=True)
-        extra = {"doc_ids": doc_dev, "cu_seqlens": cu_dev} if doc_dev is not None else {}
+        mtp_cu = (
+            cu_seqlens_from_doc_ids(doc_ids[:, :-1])
+            if (doc_ids is not None and mtp_weight > 0 and ids.shape[1] > 2)
+            else None
+        )
+        ids = _to_device(ids, device)
+        mask = _to_device(mask, device)
+        doc_dev = _to_device(doc_ids, device)
+        cu_dev = _to_device(cu, device)
+        mtp_cu_dev = _to_device(mtp_cu, device)
+        # Mark variable-length cu_seqlens dim 0 dynamic so varying doc counts never trigger Dynamo
+        # recompiles or fall back to uncompiled eager execution after step 1.
+        if loss_fn is not model.loss:
+            import torch._dynamo
+
+            if cu_dev is not None and cu_dev.shape[0] >= 2:
+                torch._dynamo.mark_dynamic(cu_dev, 0)
+            if mtp_cu_dev is not None and mtp_cu_dev.shape[0] >= 2:
+                torch._dynamo.mark_dynamic(mtp_cu_dev, 0)
+        extra = {}
+        if doc_dev is not None:
+            extra = {"doc_ids": doc_dev, "cu_seqlens": cu_dev}
+            if mtp_cu_dev is not None:
+                extra["mtp_cu_seqlens"] = mtp_cu_dev
         with autocast(device):
             loss, parts = loss_fn(ids, mtp_weight=mtp_weight, loss_mask=mask, **extra)
         (loss * (n / total)).backward()
@@ -249,6 +278,14 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
 
     loss_fn = model.loss
     if wants_compile(cfg, device):
+        import torch._dynamo
+
+        # Allow per-layer resume frames around eager Triton/varlen/Liger kernels without hitting the default limit of 8/64.
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
+        if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
+            torch._dynamo.config.accumulated_cache_size_limit = max(
+                torch._dynamo.config.accumulated_cache_size_limit, 1024
+            )
         loss_fn = torch.compile(model.loss)
         log("compiling the loss: the first step takes a minute or two longer")
     session_start = last_save = window_start = time.monotonic()

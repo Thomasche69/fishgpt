@@ -291,11 +291,17 @@ def main(argv: list[str], store=None, work: Path | None = None, model_config=Non
             mirror = store if args.mirror == "" else HubStore(args.mirror)
             mirror.check_write()  # now, not at the first checkpoint
         if device.type == "cuda":
+            from fishgpt.layers import varlen_attn_available
+
             torch.set_float32_matmul_precision("high")
             log(f"device: {torch.cuda.get_device_name(device)}")
             if not fla_available():
                 log("fla-core isn't installed: the DeltaNet layers use the slower PyTorch version "
                     "(pip install fla-core==0.6.0)")
+            if cfg.isolate_docs:
+                can_varlen = varlen_attn_available() and torch.cuda.get_device_capability(device)[0] >= 8
+                log("attention kernel: PyTorch varlen FlashAttention (doc-isolated, O(N) memory)" if can_varlen else
+                    "attention kernel: dense-masked SDPA (doc-isolated)")
             log("loss kernel: Liger fused linear cross-entropy" if liger_available() else
                 "loss kernel: checkpointed chunked cross-entropy (pip install liger-kernel for +10-15% speed)")
         else:

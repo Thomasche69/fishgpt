@@ -37,10 +37,12 @@ import sys
 import time
 
 import torch
+import torch.nn.functional as F
 
 from fishgpt.config import FishConfig, fish_l, fish_m_moe, fish_s
 from fishgpt.generate import generate
 from fishgpt.kernels.gated_delta import chunk_gated_delta_rule, fla_available, fla_gated_delta_rule
+from fishgpt.layers import _varlen_attend, causal_depthwise_conv, varlen_attn_available
 from fishgpt.model import (IGNORE, FishGPT, chunked_cross_entropy, cu_seqlens_from_doc_ids,
                            doc_ids_from_eos, liger_available)
 from fishgpt.moe import SparseMoeBlock, experts_grouped, experts_loop, route
@@ -360,7 +362,7 @@ def time_steps(dtype, backend: str, batch: int) -> None:
 
 
 def run_check_9() -> None:
-    """Check 9: Phase A upgrades on CUDA (Liger CE, fla cu_seqlens isolation, dense MTP + z-loss)."""
+    """Check 9: Phase A upgrades on CUDA (Liger CE, varlen FlashAttention, fla cu_seqlens, dynamic compile)."""
     name = torch.cuda.get_device_name(0)
     major, minor = torch.cuda.get_device_capability(0)
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
@@ -368,9 +370,83 @@ def run_check_9() -> None:
 
     ok = True
     ok &= check_liger_ce(dtype)
+    ok &= check_varlen_attn(dtype)
     ok &= check_fla_cu_seqlens(dtype)
     ok &= check_phase_a_models("cuda")
     print(f"\nCheck 9 result: {'PASS' if ok else 'FAIL'}")
+
+
+def check_varlen_attn(dtype: torch.dtype) -> bool:
+    """Verify native varlen FlashAttention (fish_l head_dim=256, GQA 8/2) and bf16 causal conv."""
+    major = torch.cuda.get_device_capability(0)[0]
+    if not varlen_attn_available() or major < 8:
+        print("\nPyTorch varlen FlashAttention: SKIP (requires PyTorch varlen_attn + sm_80+)")
+        return True
+    print("\nPyTorch varlen FlashAttention (fish_l head_dim=256, GQA 8/2) vs dense-masked SDPA:")
+    torch.manual_seed(0)
+    batch, time_, h_q, h_kv, dim = 2, 512, 8, 2, 256
+    ids = torch.ones((batch, time_), dtype=torch.long, device="cuda")
+    ids[0, 112] = 0
+    ids[0, 299] = 0
+    ids[1, 88] = 0
+    ids[1, 375] = 0
+    doc_ids = doc_ids_from_eos(ids, eos_id=0)
+    cu = cu_seqlens_from_doc_ids(doc_ids.cpu()).cuda()
+    scale = dim ** -0.5
+
+    q_base = torch.randn(batch, h_q, time_, dim, device="cuda", dtype=dtype) * 0.5
+    k_base = torch.randn(batch, h_kv, time_, dim, device="cuda", dtype=dtype) * 0.5
+    v_base = torch.randn(batch, h_kv, time_, dim, device="cuda", dtype=dtype) * 0.5
+    grad_out = torch.randn(batch, h_q, time_, dim, device="cuda", dtype=dtype)
+
+    ok = True
+    rms_limit = 3e-2 if dtype == torch.bfloat16 else 1e-2
+    try:
+        # Reference: fp32 dense-masked SDPA
+        q_r, k_r, v_r = (x.float().clone().requires_grad_() for x in (q_base, k_base, v_base))
+        causal = torch.ones((time_, time_), dtype=torch.bool, device="cuda").tril()
+        same_doc = doc_ids[:, :, None] == doc_ids[:, None, :]
+        mask = same_doc[:, None] & causal[None, None]
+        out_r = F.scaled_dot_product_attention(q_r, k_r, v_r, attn_mask=mask, scale=scale, enable_gqa=True)
+        out_r.backward(grad_out.float())
+        ref = [out_r.detach().float(), q_r.grad.float(), k_r.grad.float(), v_r.grad.float()]
+
+        # Test: varlen FlashAttention in training dtype
+        q_t, k_t, v_t = (x.clone().requires_grad_() for x in (q_base, k_base, v_base))
+        out_t = _varlen_attend(q_t, k_t, v_t, cu, scale=scale)
+        out_t.backward(grad_out)
+        got = [out_t.detach().float(), q_t.grad.float(), k_t.grad.float(), v_t.grad.float()]
+
+        for name, r, g in zip(["output", "grad q", "grad k", "grad v"], ref, got):
+            rms, worst = errors(r, g)
+            good = math.isfinite(rms) and rms < rms_limit
+            ok &= good
+            print(f"  {name:<26} low {rms:>8.1e} / {worst:.1e}" + ("" if good else "   <-- too far"))
+
+        # Zero cross-doc leak check: perturb segment 0 [0:113], segment 1 [113:300] must be bit-identical.
+        with torch.no_grad():
+            q_b, k_b, v_b = q_base.clone(), k_base.clone(), v_base.clone()
+            for x in (q_b, k_b, v_b):
+                x[0, :, :113] = x[0, :, :113] * -1.7 + 0.5
+            out_a = _varlen_attend(q_base, k_base, v_base, cu, scale=scale)
+            out_b = _varlen_attend(q_b, k_b, v_b, cu, scale=scale)
+            leak = (out_a[0, :, 113:300] - out_b[0, :, 113:300]).abs().max().item()
+        good = leak == 0.0
+        ok &= good
+        print(f"  {'cross-doc leak (max abs)':<26} {leak:>13.1e}" + ("" if good else "   <-- leaked!"))
+
+        # Verify causal_depthwise_conv preserves low-precision dtype with fp32 master weight and doc_ids.
+        x_conv = torch.randn(batch, 64, time_ + 3, device="cuda", dtype=dtype)
+        w_conv = torch.randn(64, 1, 4, device="cuda", dtype=torch.float32)
+        y_conv = causal_depthwise_conv(x_conv, w_conv, doc_ids=doc_ids)
+        conv_ok = y_conv.dtype == dtype
+        ok &= conv_ok
+        print(f"  {'causal_conv + doc_ids':<26} {str(y_conv.dtype).replace('torch.', ''):>13}"
+              + ("" if conv_ok else "   <-- promoted to fp32!"))
+    except Exception as e:
+        ok = False
+        print(f"  varlen_attn failed: {type(e).__name__}: {str(e)[:250]}")
+    return ok
 
 
 def check_liger_ce(dtype: torch.dtype) -> bool:
@@ -481,9 +557,16 @@ def check_fla_cu_seqlens(dtype: torch.dtype) -> bool:
 
 
 def check_phase_a_models(device: str) -> bool:
-    """Compiled loss + backward + step with doc_ids/cu_seqlens, dense MTP, and router z-loss."""
+    """Compiled loss + backward + step across varying cu_seqlens doc counts, dense MTP, and router z-loss."""
+    import torch._dynamo
+
+    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
+    if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
+        torch._dynamo.config.accumulated_cache_size_limit = max(
+            torch._dynamo.config.accumulated_cache_size_limit, 1024
+        )
     dev = torch.device(device)
-    print("\nPhase A compiled model step (packed doc_ids + dense MTP + router z-loss):")
+    print("\nPhase A compiled model step (varying packed cu_seqlens + dense MTP + router z-loss):")
     ok = True
     configs = [
         ("dense + doc_ids + MTP", FishConfig(
@@ -501,6 +584,7 @@ def check_phase_a_models(device: str) -> bool:
             shared_expert_intermediate_size=64, router_z_loss_coef=1e-4,
         )),
     ]
+    split_patterns = [([45], [80]), ([20, 60, 100], [35, 90]), ([10, 30, 50, 70, 90, 110], [15, 45, 75, 105])]
     for label, cfg in configs:
         print(f"  ... {label}", flush=True)
         try:
@@ -508,19 +592,25 @@ def check_phase_a_models(device: str) -> bool:
             model = FishGPT(cfg).to(dev).train()
             if cfg.num_experts > 0:
                 assert not model.mtp.layers[0].is_moe, "MTP layer should be dense SwiGLU"
-            ids = torch.randint(1, cfg.vocab_size, (2, 128), device=dev)
-            ids[0, 45] = 0
-            ids[1, 80] = 0
-            doc_ids = doc_ids_from_eos(ids, eos_id=0)
-            cu = cu_seqlens_from_doc_ids(doc_ids.cpu()).to(dev)
-            loss_fn = torch.compile(model.loss, backend="inductor" if dev.type == "cuda" else "eager")
-            with autocast(dev):
-                loss, parts = loss_fn(ids, mtp_weight=0.3, doc_ids=doc_ids, cu_seqlens=cu)
-            loss.backward()
             optimizers = build_optimizers(model, lr=2e-3, weight_decay=0.1)
-            for opt in optimizers:
-                opt.step()
-            finite = math.isfinite(loss.item()) and "mtp" in parts and (cfg.num_experts == 0 or "z_loss" in parts)
+            loss_fn = torch.compile(model.loss, backend="inductor" if dev.type == "cuda" else "eager")
+            finite = True
+            for s0, s1 in split_patterns:
+                ids = torch.randint(1, cfg.vocab_size, (2, 128), device=dev)
+                ids[0, s0] = 0
+                ids[1, s1] = 0
+                doc_ids = doc_ids_from_eos(ids, eos_id=0)
+                cu = cu_seqlens_from_doc_ids(doc_ids.cpu()).to(dev)
+                mtp_cu = cu_seqlens_from_doc_ids(doc_ids[:, :-1].cpu()).to(dev)
+                torch._dynamo.mark_dynamic(cu, 0)
+                torch._dynamo.mark_dynamic(mtp_cu, 0)
+                with autocast(dev):
+                    loss, parts = loss_fn(ids, mtp_weight=0.3, doc_ids=doc_ids, cu_seqlens=cu, mtp_cu_seqlens=mtp_cu)
+                loss.backward()
+                for opt in optimizers:
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                finite &= math.isfinite(loss.item()) and "mtp" in parts and (cfg.num_experts == 0 or "z_loss" in parts)
             ok &= finite
             z_str = f", z_loss {parts['z_loss'].item():.2f}" if "z_loss" in parts else ""
             print(f"  {label:<28} loss {loss.item():.2f}, mtp {parts['mtp'].item():.2f}{z_str}"
@@ -533,15 +623,24 @@ def check_phase_a_models(device: str) -> bool:
 
 def run_g4_speed() -> None:
     """Measure compiled bf16 training throughput and peak VRAM for fish_l and fish_m_moe at seq_len=2048."""
+    import torch._dynamo
+
+    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
+    if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
+        torch._dynamo.config.accumulated_cache_size_limit = max(
+            torch._dynamo.config.accumulated_cache_size_limit, 1024
+        )
     name = torch.cuda.get_device_name(0)
     major, minor = torch.cuda.get_device_capability(0)
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+    use_varlen = varlen_attn_available() and major >= 8
     print(f"\nG4 throughput probe on {name} (compute capability {major}.{minor}), seq_len=2048, "
-          f"MTP=0.3, isolate_docs=True, liger={liger_available()}, fla={fla_available()}:")
+          f"MTP=0.3, isolate_docs=True, liger={liger_available()}, fla={fla_available()}, varlen={use_varlen}:")
     probes = [
-        ("fish_l", fish_l(rope_theta=100_000.0), (8, 16)),
+        ("fish_l", fish_l(rope_theta=100_000.0), (16, 32)),
         ("fish_m_moe", fish_m_moe(rope_theta=100_000.0, router_z_loss_coef=1e-4), (8, 16)),
     ]
+    split_patterns = ([1024], [400, 900, 1500], [250, 600, 1000, 1400, 1800])
     for label, cfg, batches in probes:
         for mb in batches:
             print(f"  ... timing {label} at micro_batch={mb}", flush=True)
@@ -550,17 +649,25 @@ def run_g4_speed() -> None:
                 torch.manual_seed(0)
                 model = FishGPT(cfg).cuda().train()
                 loss_fn = torch.compile(model.loss)
-                ids = torch.randint(1, cfg.vocab_size, (mb, 2048), device="cuda")
-                ids[:, 1024] = 0
-                doc_ids = doc_ids_from_eos(ids, eos_id=0)
-                cu = cu_seqlens_from_doc_ids(doc_ids.cpu()).cuda()
+                # Cycle through different doc-split counts to mirror real packed batches (dynamic cu_seqlens).
+                prepared = []
+                for splits in split_patterns:
+                    ids = torch.randint(1, cfg.vocab_size, (mb, 2048), device="cuda")
+                    ids[:, splits] = 0
+                    doc_ids = doc_ids_from_eos(ids, eos_id=0)
+                    cu = cu_seqlens_from_doc_ids(doc_ids.cpu()).cuda()
+                    mtp_cu = cu_seqlens_from_doc_ids(doc_ids[:, :-1].cpu()).cuda()
+                    torch._dynamo.mark_dynamic(cu, 0)
+                    torch._dynamo.mark_dynamic(mtp_cu, 0)
+                    prepared.append((ids, doc_ids, cu, mtp_cu))
                 torch.cuda.reset_peak_memory_stats()
                 for step in range(13):
                     if step == 3:
                         torch.cuda.synchronize()
                         start = time.perf_counter()
+                    ids, doc_ids, cu, mtp_cu = prepared[step % len(prepared)]
                     with torch.autocast("cuda", dtype=dtype):
-                        loss, _ = loss_fn(ids, mtp_weight=0.3, doc_ids=doc_ids, cu_seqlens=cu)
+                        loss, _ = loss_fn(ids, mtp_weight=0.3, doc_ids=doc_ids, cu_seqlens=cu, mtp_cu_seqlens=mtp_cu)
                     loss.backward()
                     model.zero_grad(set_to_none=True)
                 torch.cuda.synchronize()

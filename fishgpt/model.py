@@ -135,7 +135,10 @@ class FishGPT(nn.Module):
         h = self.embed_tokens(input_ids)
         cos, sin = self.rotary(positions, h.dtype)
         for i, layer in enumerate(self.layers):
-            h = layer(h, cos, sin, cache, i, router_logits, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
+            h = layer(
+                h, cos, sin, cache, i if cache is not None else None, router_logits,
+                doc_ids=doc_ids, cu_seqlens=cu_seqlens,
+            )
         if cache is not None:
             cache.seq_len += time
         return h, positions
@@ -146,6 +149,7 @@ class FishGPT(nn.Module):
         hidden: torch.Tensor,
         positions: torch.Tensor,
         doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Position t combines hidden[t] with the embedding of token t+1; its output predicts token t+2."""
         cfg = self.config
@@ -159,8 +163,10 @@ class FishGPT(nn.Module):
         # assigns any cross-boundary slot to the ending document so the next document never
         # attends to it (and causal masking prevents earlier slots from seeing it).
         mtp_docs = doc_ids[:, :-1] if doc_ids is not None else None
+        if mtp_docs is not None and cu_seqlens is None:
+            cu_seqlens = cu_seqlens_from_doc_ids(mtp_docs)
         for layer in self.mtp.layers:
-            x = layer(x, cos, sin, doc_ids=mtp_docs)
+            x = layer(x, cos, sin, doc_ids=mtp_docs, cu_seqlens=cu_seqlens)
         return self.mtp.norm(x)
 
     def loss(
@@ -171,6 +177,7 @@ class FishGPT(nn.Module):
         loss_mask: torch.Tensor | None = None,
         doc_ids: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
+        mtp_cu_seqlens: torch.Tensor | None = None,
         use_liger: bool = True,
     ) -> tuple[torch.Tensor, dict]:
         """Next-token cross-entropy, plus mtp_weight x the token-after-next loss if asked for.
@@ -201,7 +208,9 @@ class FishGPT(nn.Module):
         parts = {"main": main.detach()}
         total = main
         if mtp_weight > 0 and self.mtp is not None and input_ids.shape[1] > 2:
-            mtp_h = self._mtp_hidden(input_ids, h, positions, doc_ids=doc_ids)[:, :-1]
+            mtp_h = self._mtp_hidden(
+                input_ids, h, positions, doc_ids=doc_ids, cu_seqlens=mtp_cu_seqlens
+            )[:, :-1]
             mtp = chunked_cross_entropy(mtp_h, weight, targets(2), chunk_tokens, use_liger=use_liger)
             parts["mtp"] = mtp.detach()
             total = total + mtp_weight * mtp
@@ -279,7 +288,8 @@ def _liger_cross_entropy(h: torch.Tensor, weight: torch.Tensor, targets: torch.T
     compiled loss, and hits an Inductor `aten.addmm.dtype` / `tuned_addmm` lowering bug on
     PyTorch 2.x.
     """
-    return _LIGER_CE(weight.to(h.dtype), h.contiguous(), targets.contiguous())
+    dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else h.dtype
+    return _LIGER_CE(weight.to(dt), h.to(dt).contiguous(), targets.contiguous())
 
 
 def _cross_entropy_sum(h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:

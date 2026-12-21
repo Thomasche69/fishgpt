@@ -152,20 +152,35 @@ def chunk_gated_delta_rule(
     return out, (state if output_final_state else None)
 
 
+_FLA_CHUNK = None
+_FLA_CHECKED = False
+
+
+@torch.compiler.assume_constant_result
 def fla_available() -> bool:
-    try:
-        import fla.ops.gated_delta_rule  # noqa: F401
-    except Exception:
-        return False
-    return True
+    global _FLA_CHUNK, _FLA_CHECKED
+    if not _FLA_CHECKED:
+        _FLA_CHECKED = True
+        try:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fla_chunk
+
+            _FLA_CHUNK = fla_chunk
+        except Exception:
+            _FLA_CHUNK = None
+    return _FLA_CHUNK is not None
 
 
+@torch.compiler.disable
 def fla_gated_delta_rule(
     q, k, v, g, beta, initial_state=None, output_final_state=False, use_qk_l2norm=True, scale=None, cu_seqlens=None
 ):
     # From the fla-core package (0.6.0 checked). It takes the same [batch, time, heads, dim]
-    # layout and handles more value heads than key heads itself.
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fla_chunk
+    # layout and handles more value heads than key heads itself. Runs outside TorchDynamo so
+    # varying cu_seqlens lengths never trigger recompiles or eager fallback.
+    if not fla_available():
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fla_chunk
+    else:
+        fla_chunk = _FLA_CHUNK
 
     if cu_seqlens is not None:
         batch, time = q.shape[:2]

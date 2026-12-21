@@ -71,11 +71,64 @@ class RotaryEmbedding(nn.Module):
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Rotate the first cos.shape[-1] dims of x [batch, heads, time, head_dim]; pass the rest."""
+    cos, sin = cos.to(x.dtype), sin.to(x.dtype)
     rd = cos.shape[-1]
     x_rot, x_pass = x[..., :rd], x[..., rd:]
     half = rd // 2
     rotated = torch.cat([-x_rot[..., half:], x_rot[..., :half]], dim=-1)
     return torch.cat([x_rot * cos + rotated * sin, x_pass], dim=-1)
+
+
+_VARLEN_ATTN = None
+_VARLEN_SUPPORTS_GQA = False
+_VARLEN_CHECKED = False
+
+
+def varlen_attn_available() -> bool:
+    """True when PyTorch's native varlen FlashAttention/cuDNN op is importable."""
+    global _VARLEN_ATTN, _VARLEN_SUPPORTS_GQA, _VARLEN_CHECKED
+    if not _VARLEN_CHECKED:
+        _VARLEN_CHECKED = True
+        try:
+            import inspect
+            from torch.nn.attention.varlen import varlen_attn
+
+            _VARLEN_ATTN = varlen_attn
+            _VARLEN_SUPPORTS_GQA = "enable_gqa" in inspect.signature(varlen_attn).parameters
+        except Exception:
+            _VARLEN_ATTN = None
+            _VARLEN_SUPPORTS_GQA = False
+    return _VARLEN_ATTN is not None
+
+
+@torch.compiler.assume_constant_result
+def _use_varlen(device_type: str, device_index: int | None, dtype: torch.dtype) -> bool:
+    if device_type != "cuda" or dtype not in (torch.bfloat16, torch.float16) or not varlen_attn_available():
+        return False
+    return torch.cuda.get_device_capability(device_index)[0] >= 8
+
+
+@torch.compiler.disable
+def _varlen_attend(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor, scale: float
+) -> torch.Tensor:
+    """Packed variable-length causal FlashAttention/cuDNN (O(N) memory, native GQA, no dense mask)."""
+    batch, h_q, q_len, d = q.shape
+    h_kv = k.shape[1]
+    cu32 = cu_seqlens.to(device=q.device, dtype=torch.int32).contiguous()
+    if h_q != h_kv and not _VARLEN_SUPPORTS_GQA:
+        groups = h_q // h_kv
+        k = k.repeat_interleave(groups, dim=1)
+        v = v.repeat_interleave(groups, dim=1)
+        h_kv = h_q
+    qf = q.transpose(1, 2).reshape(batch * q_len, h_q, d).contiguous()
+    kf = k.transpose(1, 2).reshape(batch * q_len, h_kv, d).contiguous()
+    vf = v.transpose(1, 2).reshape(batch * q_len, h_kv, d).contiguous()
+    kwargs = {"scale": scale, "window_size": (-1, 0)}
+    if _VARLEN_SUPPORTS_GQA:
+        kwargs["enable_gqa"] = h_q != h_kv
+    out = _VARLEN_ATTN(qf, kf, vf, cu32, cu32, q_len, q_len, **kwargs)
+    return out.reshape(batch, q_len, h_q, d).transpose(1, 2)
 
 
 class SwiGLU(nn.Module):
@@ -106,7 +159,7 @@ class GatedAttention(nn.Module):
         self.k_norm = ZeroCenteredRMSNorm(hd, config.rms_norm_eps)
 
     def forward(self, x, cos, sin, cache: FishCache | None = None, layer_idx: int | None = None,
-                doc_ids: torch.Tensor | None = None):
+                doc_ids: torch.Tensor | None = None, cu_seqlens: torch.Tensor | None = None):
         batch, time, _ = x.shape
         query, gate = self.q_proj(x).view(batch, time, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
         gate = gate.reshape(batch, time, -1)
@@ -122,11 +175,15 @@ class GatedAttention(nn.Module):
                 v = torch.cat([past["v"], v], dim=2)
             cache.layers[layer_idx] = {"k": k, "v": v}
 
-        out = self._attend(q, k, v, doc_ids=doc_ids if cache is None else None)
+        out = self._attend(
+            q, k, v,
+            doc_ids=doc_ids if cache is None else None,
+            cu_seqlens=cu_seqlens if cache is None else None,
+        )
         out = out.transpose(1, 2).reshape(batch, time, -1) * torch.sigmoid(gate)
         return self.o_proj(out)
 
-    def _attend(self, q, k, v, doc_ids: torch.Tensor | None = None):
+    def _attend(self, q, k, v, doc_ids: torch.Tensor | None = None, cu_seqlens: torch.Tensor | None = None):
         q_len, k_len = q.shape[2], k.shape[2]
         groups = self.num_heads // self.num_kv_heads
         if groups > 1 and not q.is_cuda:  # CUDA kernels share heads natively; elsewhere copy them
@@ -136,6 +193,8 @@ class GatedAttention(nn.Module):
         if q_len == k_len and doc_ids is None:
             return F.scaled_dot_product_attention(q, k, v, is_causal=True, **extra)
         if doc_ids is not None and q_len == k_len:
+            if cu_seqlens is not None and _use_varlen(q.device.type, q.device.index, q.dtype):
+                return _varlen_attend(q, k, v, cu_seqlens, scale=self.head_dim**-0.5)
             causal = torch.ones((q_len, k_len), dtype=torch.bool, device=q.device).tril()
             same_doc = doc_ids[:, :, None] == doc_ids[:, None, :]
             return F.scaled_dot_product_attention(q, k, v, attn_mask=same_doc[:, None] & causal[None, None], **extra)
@@ -157,7 +216,8 @@ def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor, doc_ids: torch.
         return F.conv1d(x, weight, groups=x.shape[1])
     taps = weight.shape[-1]
     time = x.shape[-1] - taps + 1
-    w = weight[:, 0, :]  # [channels, K]
+    # Match x's dtype (bf16 under CUDA autocast) so fp32 master weights never promote DeltaNet q/k/v to fp32.
+    w = weight[:, 0, :].to(x.dtype)  # [channels, K]
     if doc_ids is None:
         out = x[:, :, :time] * w[:, 0, None]
         for j in range(1, taps):
@@ -284,7 +344,7 @@ class DecoderLayer(nn.Module):
         if self.layer_type == "linear_attention":
             h = self.linear_attn(h, cache, layer_idx, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
         else:
-            h = self.self_attn(h, cos, sin, cache, layer_idx, doc_ids=doc_ids)
+            h = self.self_attn(h, cos, sin, cache, layer_idx, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
         x = x + h
         if not self.is_moe:
             return x + self.mlp(self.post_attention_layernorm(x))
