@@ -145,12 +145,12 @@ def accumulate_gradients(model, batches, mtp_weight: float, device: torch.device
         # Mark variable-length cu_seqlens dim 0 dynamic so varying doc counts never trigger Dynamo
         # recompiles or fall back to uncompiled eager execution after step 1.
         if loss_fn is not model.loss:
-            import torch._dynamo
+            from torch import _dynamo
 
             if cu_dev is not None and cu_dev.shape[0] >= 2:
-                torch._dynamo.mark_dynamic(cu_dev, 0)
+                _dynamo.mark_dynamic(cu_dev, 0)
             if mtp_cu_dev is not None and mtp_cu_dev.shape[0] >= 2:
-                torch._dynamo.mark_dynamic(mtp_cu_dev, 0)
+                _dynamo.mark_dynamic(mtp_cu_dev, 0)
         extra = {}
         if doc_dev is not None:
             extra = {"doc_ids": doc_dev, "cu_seqlens": cu_dev}
@@ -278,13 +278,13 @@ def train(cfg: TrainConfig, model, stream, eval_batches: list, checkpoints: Chec
 
     loss_fn = model.loss
     if wants_compile(cfg, device):
-        import torch._dynamo
+        from torch import _dynamo
 
         # Allow per-layer resume frames around eager Triton/varlen/Liger kernels without hitting the default limit of 8/64.
-        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
-        if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
-            torch._dynamo.config.accumulated_cache_size_limit = max(
-                torch._dynamo.config.accumulated_cache_size_limit, 1024
+        _dynamo.config.cache_size_limit = max(_dynamo.config.cache_size_limit, 128)
+        if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
+            _dynamo.config.accumulated_cache_size_limit = max(
+                _dynamo.config.accumulated_cache_size_limit, 1024
             )
         loss_fn = torch.compile(model.loss)
         log("compiling the loss: the first step takes a minute or two longer")

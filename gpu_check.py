@@ -558,12 +558,12 @@ def check_fla_cu_seqlens(dtype: torch.dtype) -> bool:
 
 def check_phase_a_models(device: str) -> bool:
     """Compiled loss + backward + step across varying cu_seqlens doc counts, dense MTP, and router z-loss."""
-    import torch._dynamo
+    from torch import _dynamo
 
-    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
-    if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
-        torch._dynamo.config.accumulated_cache_size_limit = max(
-            torch._dynamo.config.accumulated_cache_size_limit, 1024
+    _dynamo.config.cache_size_limit = max(_dynamo.config.cache_size_limit, 128)
+    if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
+        _dynamo.config.accumulated_cache_size_limit = max(
+            _dynamo.config.accumulated_cache_size_limit, 1024
         )
     dev = torch.device(device)
     print("\nPhase A compiled model step (varying packed cu_seqlens + dense MTP + router z-loss):")
@@ -602,8 +602,8 @@ def check_phase_a_models(device: str) -> bool:
                 doc_ids = doc_ids_from_eos(ids, eos_id=0)
                 cu = cu_seqlens_from_doc_ids(doc_ids.cpu()).to(dev)
                 mtp_cu = cu_seqlens_from_doc_ids(doc_ids[:, :-1].cpu()).to(dev)
-                torch._dynamo.mark_dynamic(cu, 0)
-                torch._dynamo.mark_dynamic(mtp_cu, 0)
+                _dynamo.mark_dynamic(cu, 0)
+                _dynamo.mark_dynamic(mtp_cu, 0)
                 with autocast(dev):
                     loss, parts = loss_fn(ids, mtp_weight=0.3, doc_ids=doc_ids, cu_seqlens=cu, mtp_cu_seqlens=mtp_cu)
                 loss.backward()
@@ -623,12 +623,12 @@ def check_phase_a_models(device: str) -> bool:
 
 def run_g4_speed() -> None:
     """Measure compiled bf16 training throughput and peak VRAM for fish_l and fish_m_moe at seq_len=2048."""
-    import torch._dynamo
+    from torch import _dynamo
 
-    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
-    if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
-        torch._dynamo.config.accumulated_cache_size_limit = max(
-            torch._dynamo.config.accumulated_cache_size_limit, 1024
+    _dynamo.config.cache_size_limit = max(_dynamo.config.cache_size_limit, 128)
+    if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
+        _dynamo.config.accumulated_cache_size_limit = max(
+            _dynamo.config.accumulated_cache_size_limit, 1024
         )
     name = torch.cuda.get_device_name(0)
     major, minor = torch.cuda.get_device_capability(0)
@@ -657,8 +657,8 @@ def run_g4_speed() -> None:
                     doc_ids = doc_ids_from_eos(ids, eos_id=0)
                     cu = cu_seqlens_from_doc_ids(doc_ids.cpu()).cuda()
                     mtp_cu = cu_seqlens_from_doc_ids(doc_ids[:, :-1].cpu()).cuda()
-                    torch._dynamo.mark_dynamic(cu, 0)
-                    torch._dynamo.mark_dynamic(mtp_cu, 0)
+                    _dynamo.mark_dynamic(cu, 0)
+                    _dynamo.mark_dynamic(mtp_cu, 0)
                     prepared.append((ids, doc_ids, cu, mtp_cu))
                 torch.cuda.reset_peak_memory_stats()
                 for step in range(13):
