@@ -112,6 +112,13 @@ class FishGPT(nn.Module):
             mtp_logits = self.output_layer(self._mtp_hidden(input_ids, h, positions, doc_ids=doc_ids))
         return FishOutput(logits=logits, hidden=h, mtp_logits=mtp_logits)
 
+    def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Token lookup; stays in the active CUDA autocast dtype (bf16) so the residual stream doesn't stay fp32."""
+        h = self.embed_tokens(input_ids)
+        if h.is_cuda and torch.is_autocast_enabled("cuda"):
+            h = h.to(torch.get_autocast_dtype("cuda"))
+        return h
+
     def _trunk(
         self,
         input_ids: torch.Tensor,
@@ -132,7 +139,7 @@ class FishGPT(nn.Module):
         else:
             start = cache.seq_len if cache is not None else 0
             positions = torch.arange(start, start + time, device=input_ids.device)
-        h = self.embed_tokens(input_ids)
+        h = self._embed(input_ids)
         cos, sin = self.rotary(positions, h.dtype)
         for i, layer in enumerate(self.layers):
             h = layer(
@@ -154,7 +161,7 @@ class FishGPT(nn.Module):
         """Position t combines hidden[t] with the embedding of token t+1; its output predicts token t+2."""
         cfg = self.config
         h = hidden if cfg.mtp_hidden == "pre_norm" else self.norm(hidden)
-        e = self.mtp.pre_fc_norm_embedding(self.embed_tokens(input_ids[:, 1:]))
+        e = self.mtp.pre_fc_norm_embedding(self._embed(input_ids[:, 1:]))
         h = self.mtp.pre_fc_norm_hidden(h[:, :-1])
         x = self.mtp.fc(torch.cat([e, h] if cfg.mtp_concat_order == "embed_first" else [h, e], dim=-1))
         pos = positions[:, 1:] if positions.ndim == 2 else positions[1:]

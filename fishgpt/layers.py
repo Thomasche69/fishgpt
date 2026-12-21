@@ -108,26 +108,40 @@ def _use_varlen(device_type: str, device_index: int | None, dtype: torch.dtype) 
     return torch.cuda.get_device_capability(device_index)[0] >= 8
 
 
+def _linear_dtype(x: torch.Tensor) -> torch.dtype:
+    """Active matmul dtype for fused weight concatenation under CUDA autocast."""
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda")
+    return x.dtype
+
+
 @torch.compiler.disable
-def _varlen_attend(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor, scale: float
+def _varlen_attend_packed(
+    qf: torch.Tensor, kf: torch.Tensor, vf: torch.Tensor, cu_seqlens: torch.Tensor, max_len: int, scale: float
 ) -> torch.Tensor:
-    """Packed variable-length causal FlashAttention/cuDNN (O(N) memory, native GQA, no dense mask)."""
-    batch, h_q, q_len, d = q.shape
-    h_kv = k.shape[1]
-    cu32 = cu_seqlens.to(device=q.device, dtype=torch.int32).contiguous()
+    """Packed variable-length causal FlashAttention/cuDNN on contiguous [B*T, H, D] tensors (zero transposes)."""
+    h_q, h_kv = qf.shape[1], kf.shape[1]
+    cu32 = cu_seqlens.to(device=qf.device, dtype=torch.int32).contiguous()
     if h_q != h_kv and not _VARLEN_SUPPORTS_GQA:
         groups = h_q // h_kv
-        k = k.repeat_interleave(groups, dim=1)
-        v = v.repeat_interleave(groups, dim=1)
-        h_kv = h_q
-    qf = q.transpose(1, 2).reshape(batch * q_len, h_q, d).contiguous()
-    kf = k.transpose(1, 2).reshape(batch * q_len, h_kv, d).contiguous()
-    vf = v.transpose(1, 2).reshape(batch * q_len, h_kv, d).contiguous()
+        kf = kf.repeat_interleave(groups, dim=1).contiguous()
+        vf = vf.repeat_interleave(groups, dim=1).contiguous()
     kwargs = {"scale": scale, "window_size": (-1, 0)}
     if _VARLEN_SUPPORTS_GQA:
         kwargs["enable_gqa"] = h_q != h_kv
-    out = _VARLEN_ATTN(qf, kf, vf, cu32, cu32, q_len, q_len, **kwargs)
+    return _VARLEN_ATTN(qf, kf, vf, cu32, cu32, max_len, max_len, **kwargs)
+
+
+def _varlen_attend(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor, scale: float
+) -> torch.Tensor:
+    """Packed variable-length causal FlashAttention/cuDNN for [B, H, T, D] inputs."""
+    batch, h_q, q_len, d = q.shape
+    h_kv = k.shape[1]
+    qf = q.transpose(1, 2).reshape(batch * q_len, h_q, d).contiguous()
+    kf = k.transpose(1, 2).reshape(batch * q_len, h_kv, d).contiguous()
+    vf = v.transpose(1, 2).reshape(batch * q_len, h_kv, d).contiguous()
+    out = _varlen_attend_packed(qf, kf, vf, cu_seqlens, q_len, scale)
     return out.reshape(batch, q_len, h_q, d).transpose(1, 2)
 
 
@@ -139,6 +153,12 @@ class SwiGLU(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Fuse gate_proj + up_proj into one GEMM on CUDA training batches (reads x once; same state_dict keys).
+        if x.is_cuda and x.numel() >= 64 * x.shape[-1]:
+            dt = _linear_dtype(x)
+            w_gu = torch.cat([self.gate_proj.weight.to(dt), self.up_proj.weight.to(dt)], dim=0)
+            gate, up = F.linear(x, w_gu).chunk(2, dim=-1)
+            return self.down_proj(F.silu(gate) * up)
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -161,11 +181,42 @@ class GatedAttention(nn.Module):
     def forward(self, x, cos, sin, cache: FishCache | None = None, layer_idx: int | None = None,
                 doc_ids: torch.Tensor | None = None, cu_seqlens: torch.Tensor | None = None):
         batch, time, _ = x.shape
-        query, gate = self.q_proj(x).view(batch, time, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
+        q_width = self.num_heads * self.head_dim * 2
+        kv_width = self.num_kv_heads * self.head_dim
+        if cache is None and x.is_cuda and batch * time >= 64:
+            dt = _linear_dtype(x)
+            w_qkv = torch.cat(
+                [self.q_proj.weight.to(dt), self.k_proj.weight.to(dt), self.v_proj.weight.to(dt)], dim=0
+            )
+            q_raw, k_raw, v_raw = torch.split(F.linear(x, w_qkv), [q_width, kv_width, kv_width], dim=-1)
+        else:
+            q_raw, k_raw, v_raw = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+
+        query, gate = q_raw.view(batch, time, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
         gate = gate.reshape(batch, time, -1)
+
+        # Fast zero-transpose path for packed doc-isolated FlashAttention on sm_80+ CUDA:
+        # keep q/k/v in [B, T, H, D] through QK-norm + RoPE so Inductor writes contiguous [B*T, H, D] directly.
+        if (
+            cache is None
+            and doc_ids is not None
+            and cu_seqlens is not None
+            and _use_varlen(q_raw.device.type, q_raw.device.index, q_raw.dtype)
+        ):
+            cos_t = cos.transpose(1, 2) if cos.ndim == 4 else cos[:, None, :]
+            sin_t = sin.transpose(1, 2) if sin.ndim == 4 else sin[:, None, :]
+            q = apply_rope(self.q_norm(query), cos_t, sin_t).reshape(batch * time, self.num_heads, self.head_dim).contiguous()
+            k = apply_rope(
+                self.k_norm(k_raw.view(batch, time, self.num_kv_heads, self.head_dim)), cos_t, sin_t
+            ).reshape(batch * time, self.num_kv_heads, self.head_dim).contiguous()
+            v = v_raw.reshape(batch * time, self.num_kv_heads, self.head_dim).contiguous()
+            out = _varlen_attend_packed(q, k, v, cu_seqlens, time, scale=self.head_dim**-0.5)
+            out = out.reshape(batch, time, -1) * torch.sigmoid(gate)
+            return self.o_proj(out)
+
         q = self.q_norm(query).transpose(1, 2)
-        k = self.k_norm(self.k_proj(x).view(batch, time, self.num_kv_heads, self.head_dim)).transpose(1, 2)
-        v = self.v_proj(x).view(batch, time, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        k = self.k_norm(k_raw.view(batch, time, self.num_kv_heads, self.head_dim)).transpose(1, 2)
+        v = v_raw.view(batch, time, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
 
         if cache is not None:
@@ -231,6 +282,32 @@ def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor, doc_ids: torch.
     return out
 
 
+def _causal_depthwise_conv_btc(
+    x: torch.Tensor, weight: torch.Tensor, doc_ids: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Causal depthwise conv directly in token-major [batch, time, channels] layout.
+
+    Equivalent to left-padding by K-1 and calling `causal_depthwise_conv` in [B, C, T],
+    but avoids materializing two 400 MB transposes and a padded copy on every DeltaNet layer.
+    Under torch.compile, Inductor fuses all K taps + SiLU + contiguous q/k/v split into one kernel.
+    """
+    taps = weight.shape[-1]
+    time = x.shape[1]
+    w = weight[:, 0, :].to(x.dtype)  # [channels, K]
+    out = x * w[:, taps - 1]
+    for lag in range(1, taps):
+        if lag >= time:
+            break
+        prev = x[:, :-lag]
+        if doc_ids is not None:
+            same = (doc_ids[:, :-lag] == doc_ids[:, lag:]).unsqueeze(-1)
+            term = prev * same * w[:, taps - 1 - lag]
+        else:
+            term = prev * w[:, taps - 1 - lag]
+        out = out + F.pad(term, (0, 0, lag, 0))
+    return out
+
+
 class GatedDeltaNet(nn.Module):
     """Linear attention with a memory that forgets (g) and corrects itself (the delta rule)."""
 
@@ -242,11 +319,12 @@ class GatedDeltaNet(nn.Module):
         self.v_dim = config.linear_value_head_dim
         self.key_width = self.num_k_heads * self.k_dim
         self.value_width = self.num_v_heads * self.v_dim
+        self.conv_dim = 2 * self.key_width + self.value_width
         self.conv_kernel = config.linear_conv_kernel
         self.backend = config.delta_backend
         self.chunk_size = config.chunk_size
         d = config.hidden_size
-        conv_dim = 2 * self.key_width + self.value_width
+        conv_dim = self.conv_dim
 
         self.in_proj_qkv = nn.Linear(d, conv_dim, bias=False)  # [q | k | v]
         self.in_proj_z = nn.Linear(d, self.value_width, bias=False)  # output gate
@@ -269,21 +347,53 @@ class GatedDeltaNet(nn.Module):
         batch, time, _ = x.shape
         past = cache.layers[layer_idx] if cache is not None else None
 
-        # Short causal convolution over q, k and v: each sees itself and the 3 tokens before it.
-        mixed = self.in_proj_qkv(x).transpose(1, 2)  # [batch, channels, time]
-        if past is None:
-            mixed = F.pad(mixed, (self.conv_kernel - 1, 0))
+        if cache is None:
+            # Fuse qkv + b + a on CUDA training batches so x is read once and tiny width-16 a/b
+            # GEMMs disappear; in_proj_z stays separate after fla so z never pins the qkv buffer.
+            if x.is_cuda and batch * time >= 64:
+                dt = _linear_dtype(x)
+                w_qkvba = torch.cat(
+                    [
+                        self.in_proj_qkv.weight.to(dt),
+                        self.in_proj_b.weight.to(dt),
+                        self.in_proj_a.weight.to(dt),
+                    ],
+                    dim=0,
+                )
+                mixed, b_raw, a_raw = torch.split(
+                    F.linear(x, w_qkvba), [self.conv_dim, self.num_v_heads, self.num_v_heads], dim=-1
+                )
+            else:
+                mixed = self.in_proj_qkv(x)
+                b_raw = self.in_proj_b(x)
+                a_raw = self.in_proj_a(x)
+            mixed = F.silu(_causal_depthwise_conv_btc(mixed, self.conv1d.weight, doc_ids=doc_ids))
+            q, k, v = torch.split(mixed, [self.key_width, self.key_width, self.value_width], dim=-1)
+            # Keep q/k/v contiguous inside the compiled graph so Inductor fuses conv+silu+split
+            # into one kernel and fla performs zero input-guard copies.
+            q = q.reshape(batch, time, self.num_k_heads, self.k_dim).contiguous()
+            k = k.reshape(batch, time, self.num_k_heads, self.k_dim).contiguous()
+            v = v.reshape(batch, time, self.num_v_heads, self.v_dim).contiguous()
+            beta = b_raw.sigmoid().contiguous()
+            g = -_upcast(self.A_log).exp() * F.softplus(_upcast(a_raw) + self.dt_bias)
         else:
-            mixed = torch.cat([past["conv"].to(mixed.dtype), mixed], dim=-1)
-        conv_state = mixed[:, :, -(self.conv_kernel - 1) :]
-        mixed = F.silu(causal_depthwise_conv(mixed, self.conv1d.weight, doc_ids=doc_ids if past is None else None)).transpose(1, 2)
+            # Short causal convolution over q, k and v: each sees itself and the 3 tokens before it.
+            mixed = self.in_proj_qkv(x).transpose(1, 2)  # [batch, channels, time]
+            if past is None:
+                mixed = F.pad(mixed, (self.conv_kernel - 1, 0))
+            else:
+                mixed = torch.cat([past["conv"].to(mixed.dtype), mixed], dim=-1)
+            conv_state = mixed[:, :, -(self.conv_kernel - 1) :]
+            mixed = F.silu(
+                causal_depthwise_conv(mixed, self.conv1d.weight, doc_ids=doc_ids if past is None else None)
+            ).transpose(1, 2)
 
-        q, k, v = torch.split(mixed, [self.key_width, self.key_width, self.value_width], dim=-1)
-        q = q.reshape(batch, time, self.num_k_heads, self.k_dim)
-        k = k.reshape(batch, time, self.num_k_heads, self.k_dim)
-        v = v.reshape(batch, time, self.num_v_heads, self.v_dim)
-        beta = self.in_proj_b(x).sigmoid()
-        g = -_upcast(self.A_log).exp() * F.softplus(_upcast(self.in_proj_a(x)) + self.dt_bias)
+            q, k, v = torch.split(mixed, [self.key_width, self.key_width, self.value_width], dim=-1)
+            q = q.reshape(batch, time, self.num_k_heads, self.k_dim)
+            k = k.reshape(batch, time, self.num_k_heads, self.k_dim)
+            v = v.reshape(batch, time, self.num_v_heads, self.v_dim)
+            beta = self.in_proj_b(x).sigmoid()
+            g = -_upcast(self.A_log).exp() * F.softplus(_upcast(self.in_proj_a(x)) + self.dt_bias)
 
         out, state = gated_delta_rule(
             q,

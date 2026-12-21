@@ -42,9 +42,10 @@ import torch.nn.functional as F
 from fishgpt.config import FishConfig, fish_l, fish_m_moe, fish_s
 from fishgpt.generate import generate
 from fishgpt.kernels.gated_delta import chunk_gated_delta_rule, fla_available, fla_gated_delta_rule
-from fishgpt.layers import _varlen_attend, causal_depthwise_conv, varlen_attn_available
+from fishgpt.layers import (GatedAttention, RotaryEmbedding, _causal_depthwise_conv_btc, _varlen_attend,
+                            causal_depthwise_conv, varlen_attn_available)
 from fishgpt.model import (IGNORE, FishGPT, chunked_cross_entropy, cu_seqlens_from_doc_ids,
-                           doc_ids_from_eos, liger_available)
+                           doc_ids_from_eos, liger_available, positions_from_doc_ids)
 from fishgpt.moe import SparseMoeBlock, experts_grouped, experts_loop, route
 from fishgpt.train.loop import autocast
 from fishgpt.train.optim import build_optimizers
@@ -435,14 +436,69 @@ def check_varlen_attn(dtype: torch.dtype) -> bool:
         ok &= good
         print(f"  {'cross-doc leak (max abs)':<26} {leak:>13.1e}" + ("" if good else "   <-- leaked!"))
 
-        # Verify causal_depthwise_conv preserves low-precision dtype with fp32 master weight and doc_ids.
-        x_conv = torch.randn(batch, 64, time_ + 3, device="cuda", dtype=dtype)
-        w_conv = torch.randn(64, 1, 4, device="cuda", dtype=torch.float32)
-        y_conv = causal_depthwise_conv(x_conv, w_conv, doc_ids=doc_ids)
-        conv_ok = y_conv.dtype == dtype
+        # Verify token-major _causal_depthwise_conv_btc matches causal_depthwise_conv (fwd + bwd + dtype + zero leak).
+        x_btc_base = torch.randn(batch, time_, 64, device="cuda", dtype=dtype) * 0.5
+        w_conv_base = torch.randn(64, 1, 4, device="cuda", dtype=torch.float32) * 0.5
+        g_conv = torch.randn_like(x_btc_base)
+        x_ref = x_btc_base.float().clone().requires_grad_()
+        w_ref = w_conv_base.clone().requires_grad_()
+        y_ref = causal_depthwise_conv(F.pad(x_ref.transpose(1, 2), (3, 0)), w_ref, doc_ids=doc_ids).transpose(1, 2)
+        y_ref.backward(g_conv.float())
+        x_btc = x_btc_base.clone().requires_grad_()
+        w_btc = w_conv_base.clone().requires_grad_()
+        y_btc = _causal_depthwise_conv_btc(x_btc, w_btc, doc_ids=doc_ids)
+        y_btc.backward(g_conv)
+        conv_ok = y_btc.dtype == dtype
+        for name, r, g in zip(
+            ["conv_btc output", "conv_btc grad x", "conv_btc grad w"],
+            [y_ref.detach(), x_ref.grad, w_ref.grad],
+            [y_btc.detach().float(), x_btc.grad.float(), w_btc.grad.float()],
+        ):
+            rms, worst = errors(r, g)
+            good = math.isfinite(rms) and rms < rms_limit
+            conv_ok &= good
+            print(f"  {name:<26} low {rms:>8.1e} / {worst:.1e}" + ("" if good else "   <-- too far"))
+        with torch.no_grad():
+            x_pert = x_btc_base.clone()
+            x_pert[0, :113] = x_pert[0, :113] * -1.7 + 0.5
+            c_leak = (
+                _causal_depthwise_conv_btc(x_btc_base, w_conv_base, doc_ids=doc_ids)[0, 113:300]
+                - _causal_depthwise_conv_btc(x_pert, w_conv_base, doc_ids=doc_ids)[0, 113:300]
+            ).abs().max().item()
+        conv_ok &= c_leak == 0.0
         ok &= conv_ok
-        print(f"  {'causal_conv + doc_ids':<26} {str(y_conv.dtype).replace('torch.', ''):>13}"
-              + ("" if conv_ok else "   <-- promoted to fp32!"))
+        print(f"  {'conv_btc dtype / leak':<26} {str(y_btc.dtype).replace('torch.', ''):>8} / {c_leak:.1e}"
+              + ("" if conv_ok else "   <-- mismatch!"))
+
+        # Verify full zero-transpose GatedAttention (fused qkv + varlen) matches fp32 dense-masked SDPA.
+        attn_cfg = fish_l(rope_theta=100_000.0)
+        attn = GatedAttention(attn_cfg).cuda()
+        rotary = RotaryEmbedding(attn_cfg).cuda()
+        pos = positions_from_doc_ids(doc_ids)
+        x_a_base = torch.randn(batch, time_, attn_cfg.hidden_size, device="cuda", dtype=dtype) * 0.3
+        g_a = torch.randn_like(x_a_base)
+        # Reference: fp32 dense-masked path (cu_seqlens=None)
+        x_ar = x_a_base.float().clone().requires_grad_()
+        cos_r, sin_r = rotary(pos, torch.float32)
+        y_ar = attn(x_ar, cos_r, sin_r, doc_ids=doc_ids, cu_seqlens=None)
+        y_ar.backward(g_a.float())
+        grad_xr = x_ar.grad.detach().float()
+        attn.zero_grad(set_to_none=True)
+        # Test: bf16 autocast fused qkv + zero-transpose varlen path
+        x_at = x_a_base.clone().requires_grad_()
+        cos_t, sin_t = rotary(pos, dtype)
+        with torch.autocast("cuda", dtype=dtype):
+            y_at = attn(x_at, cos_t, sin_t, doc_ids=doc_ids, cu_seqlens=cu)
+        y_at.backward(g_a)
+        for name, r, g in zip(
+            ["GatedAttn varlen out", "GatedAttn varlen grad x"],
+            [y_ar.detach().float(), grad_xr],
+            [y_at.detach().float(), x_at.grad.detach().float()],
+        ):
+            rms, worst = errors(r, g)
+            good = math.isfinite(rms) and rms < rms_limit
+            ok &= good
+            print(f"  {name:<26} low {rms:>8.1e} / {worst:.1e}" + ("" if good else "   <-- too far"))
     except Exception as e:
         ok = False
         print(f"  varlen_attn failed: {type(e).__name__}: {str(e)[:250]}")
