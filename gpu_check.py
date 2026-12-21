@@ -289,7 +289,7 @@ def check_moe_model(device: str) -> bool:
     try:
         loss_fn = torch.compile(model.loss, fullgraph=True, backend="inductor" if dev.type == "cuda" else "eager")
         with autocast(dev):
-            loss, _ = loss_fn(ids)
+            loss, _ = loss_fn(ids, use_liger=False)
         loss.backward()
         weights = list(model.parameters())
         before = [w.detach().clone() for w in weights]

@@ -171,6 +171,7 @@ class FishGPT(nn.Module):
         loss_mask: torch.Tensor | None = None,
         doc_ids: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
+        use_liger: bool = True,
     ) -> tuple[torch.Tensor, dict]:
         """Next-token cross-entropy, plus mtp_weight x the token-after-next loss if asked for.
 
@@ -196,12 +197,12 @@ class FishGPT(nn.Module):
         router_logits = [] if self.config.num_experts > 0 else None
         h, positions = self._trunk(input_ids, router_logits=router_logits, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
         weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
-        main = chunked_cross_entropy(self.norm(h)[:, :-1], weight, targets(1), chunk_tokens)
+        main = chunked_cross_entropy(self.norm(h)[:, :-1], weight, targets(1), chunk_tokens, use_liger=use_liger)
         parts = {"main": main.detach()}
         total = main
         if mtp_weight > 0 and self.mtp is not None and input_ids.shape[1] > 2:
             mtp_h = self._mtp_hidden(input_ids, h, positions, doc_ids=doc_ids)[:, :-1]
-            mtp = chunked_cross_entropy(mtp_h, weight, targets(2), chunk_tokens)
+            mtp = chunked_cross_entropy(mtp_h, weight, targets(2), chunk_tokens, use_liger=use_liger)
             parts["mtp"] = mtp.detach()
             total = total + mtp_weight * mtp
         if router_logits is not None:
@@ -270,6 +271,17 @@ def _use_liger(is_cuda: bool) -> bool:
     return is_cuda and liger_available()
 
 
+@torch.compiler.disable
+def _liger_cross_entropy(h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Run Liger's hand-fused Triton+cuBLAS autograd CE eagerly outside TorchDynamo.
+
+    Tracing inside LigerFusedLinearCrossEntropyFunction breaks on `.item()`, corrupts the
+    compiled loss, and hits an Inductor `aten.addmm.dtype` / `tuned_addmm` lowering bug on
+    PyTorch 2.x.
+    """
+    return _LIGER_CE(weight.to(h.dtype), h.contiguous(), targets.contiguous())
+
+
 def _cross_entropy_sum(h: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     logits = F.linear(h, weight)
     logits = logits.to(torch.promote_types(logits.dtype, torch.float32))  # at least fp32; fp64 stays fp64
@@ -286,7 +298,7 @@ def chunked_cross_entropy(
     h = h.reshape(-1, h.shape[-1])
     targets = targets.reshape(-1)
     if use_liger and _use_liger(h.is_cuda):
-        return _LIGER_CE(weight.to(h.dtype), h.contiguous(), targets.contiguous())
+        return _liger_cross_entropy(h, weight, targets)
 
     from torch.utils.checkpoint import checkpoint
 
